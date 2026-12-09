@@ -247,6 +247,27 @@ video_rate_ctrl_handle_t kvs_media_get_video_rate_ctrl(void);
  */
 void kvs_media_report_network_estimate_bps(uint32_t bps);
 
+/**
+ * @brief A viewer's transport just became ready (peer connection CONNECTED):
+ * hold P-frames and request an IDR so its first decodable frame is immediate.
+ */
+void kvs_media_arm_keyframe_for_viewer(void);
+
+/**
+ * @brief Loss the viewer itself reported for the video track (RTCP receiver
+ * reports), as sampled by the sender's 2 s stats window.
+ * @param loss_tenths_pct  fractionLost of the latest report, in tenths of a percent
+ * @param nack_2s          NACKs received in the last window
+ * @param age_ms           Age of the sample
+ * @return false until the first receiver report of the session has been seen
+ */
+bool kvs_media_get_viewer_loss(uint32_t *loss_tenths_pct, uint32_t *nack_2s, uint32_t *age_ms, uint64_t *report_seq);
+/** Round-trip time (ms) the viewer's last RTCP receiver report measured; 0 until one lands. */
+uint32_t kvs_media_get_viewer_rtt_ms(void);
+
+/** Live playout-delay ceiling for a session's ICE path (KVS_LIVE_MAX_DELAY_*_MS). */
+uint16_t kvs_media_live_max_delay_ms(uint8_t ice_path);
+
 #ifdef __cplusplus
 }
 #endif

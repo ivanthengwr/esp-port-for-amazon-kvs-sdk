@@ -39,6 +39,35 @@ extern "C" {
  * @brief KVS peer connection client data
  * Contains the KVS-specific configuration and state
  */
+/* How the selected candidate pair reaches the viewer. */
+#define KVS_ICE_PATH_UNKNOWN 0
+#define KVS_ICE_PATH_HOST    1   /* same LAN */
+#define KVS_ICE_PATH_DIRECT  2   /* srflx/prflx: over the internet, no relay */
+#define KVS_ICE_PATH_RELAY   3   /* TURN */
+
+/* Ceiling on the viewer's jitter buffer for LIVE video (playout-delay RTP header
+ * extension, max field). libwebrtc sizes that buffer from how much later large
+ * frames land than small ones, ratchets it up on any burst and lets it decay
+ * only slowly: a LAN session sat at 270 ms of buffer with 10 ms
+ * of jitter for its whole life. A hard ceiling bounds the glass-to-glass
+ * delay; a frame later than this is dropped instead of waited for. */
+#define KVS_LIVE_MAX_DELAY_LAN_MS 150
+#define KVS_LIVE_MAX_DELAY_WAN_MS 300
+/* Off the LAN the ceiling follows the round-trip. A NACK repair lands about one
+ * RTT after the loss, so a ceiling at or under the RTT drops every repaired frame
+ * and the picture stalls until the next keyframe. 300 ms was set where relayed
+ * RTTs were 24-126 ms; a viewer reaching the camera through a relay in another
+ * country ran 140-236 ms. The ceiling becomes the sustained RTT (lower of two consecutive
+ * receiver-report windows, so one spike does not count) plus this margin, rounded
+ * up to 50 ms, between the path default and the cap.
+ * It comes back down too: after KVS_LIVE_LOWER_REPORTS windows in a row that each
+ * want less, it drops to the highest of them. The same day a two-way session on
+ * our rig pushed the RTT to 235-601 ms for ~6 s (camera CPU-bound, phone feed on)
+ * and a rise-only ceiling sat at 700 ms for the rest of the session at 28-50 ms. */
+#define KVS_LIVE_RTT_MARGIN_MS       200
+#define KVS_LIVE_MAX_DELAY_WAN_CAP_MS 800
+#define KVS_LIVE_LOWER_REPORTS       5     /* 2 s windows: ~10 s */
+
 typedef struct {
     kvs_peer_connection_config_t config;
     bool initialized;
@@ -144,6 +173,14 @@ typedef struct kvs_pc_session_s {
 
     // Media streaming state
     volatile ATOMIC_BOOL media_started;
+    /* Set while this viewer plays a recording: the live fan-out skips it and
+     * a player task writes recorded frames to its transceivers instead. */
+    volatile bool playback_active;
+    /* Selected ICE path, known once CONNECTED: sizes the playback buffer. */
+    volatile uint8_t ice_path;       /* KVS_ICE_PATH_* */
+    /* Live playout-delay ceiling for this viewer: set at CONNECTED from the path,
+     * raised with the round-trip off the LAN (under the client's statsLock). */
+    volatile uint16_t live_max_delay_ms;
     volatile INT32 last_kvs_state;  // Last RTC_PEER_CONNECTION_STATE seen (diagnostic)
     bool media_threads_started;
     uint64_t audio_timestamp;
@@ -162,6 +199,12 @@ typedef struct kvs_pc_session_s {
         UINT64 current_video_bitrate;
         UINT64 current_audio_bitrate;
         UINT64 last_adjustment_time_ms;
+        UINT64 last_viewer_report;        // reportsReceived of the RR last acted on
+        UINT32 min_rtt_ms;                // lowest RR round-trip seen this session (delay-based backoff baseline)
+        UINT32 rtt_strikes;               // consecutive fresh reports with a bloated round-trip
+        UINT32 prev_rtt_ms;               // RR round-trip of the previous fresh report (live delay ceiling)
+        UINT32 live_low_streak;           // consecutive fresh reports wanting a lower live ceiling
+        UINT16 live_low_want;             // highest ceiling those reports wanted
     } twcc_metadata;
 
     // Metrics

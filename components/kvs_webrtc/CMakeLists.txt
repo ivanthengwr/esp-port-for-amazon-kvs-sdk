@@ -193,6 +193,17 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     -DENABLE_STREAMING
     -DKVS_USE_PLATFORM_TYPES
     -DKVS_PLAT_ESP_FREERTOS
+    # A viewer whose inbound traffic (STUN consent checks every 2.5 s, RTCP every
+    # second, its microphone) stops for 8 s is gone. Upstream waits 30 s, and until
+    # then every frame is still written to the dead session: as measured, a
+    # view switch on the phone cost the new viewer 20 s at 16 fps. (patch 0014)
+    -DKVS_ICE_ENTER_STATE_DISCONNECTION_GRACE_PERIOD=80000000ULL
+    # Received audio (the viewer's microphone, played on the speaker): wait 60 ms
+    # for a late packet, not the 2 s the video jitter buffer uses. Nothing
+    # retransmits audio, so the 2 s only held the talk audio back after every lost
+    # packet and then delivered it in one burst; 60 ms still covers a packet that
+    # arrives two places late. (patch 0016)
+    -DDEFAULT_AUDIO_JITTER_BUFFER_MAX_LATENCY=600000ULL
 )
 
 # lws needs custom headers on FreeRTOS, where its own config leaves them off. On

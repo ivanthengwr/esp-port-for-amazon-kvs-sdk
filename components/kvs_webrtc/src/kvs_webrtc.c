@@ -25,6 +25,7 @@
 #include "kvs_webrtc_internal.h"
 #include "kvs_liveness.h"
 #include "kvs_media.h"
+#include "video_rate_ctrl.h"
 #include <com/amazonaws/kinesis/video/webrtcclient/Include.h>
 #include "esp_log.h"
 #include <stdlib.h>
@@ -33,6 +34,11 @@
 #include "video_capture.h"
 #include "app_webrtc.h"
 #include "WebRtcLogging.h"
+
+/* Bitrate cap applied while the selected ICE pair is a TURN relay; 0 leaves the
+ * relayed session to the rate ladder, TWCC and receiver-report loss like every
+ * other path (see Kconfig). Composes with (only lowers) the TWCC ceiling. */
+#define KVS_RELAY_BITRATE_CAP_BPS   (CONFIG_KVS_WEBRTC_RELAY_BITRATE_CAP_KBPS * 1000)
 
 static const char *TAG = "kvs_webrtc";
 
@@ -373,6 +379,16 @@ static WEBRTC_STATUS kvs_pc_init(void *pc_cfg, void **ppPeerConnectionClient)
         client_data->trickleIce = client_data->config.trickle_ice;
     }
 
+    /* Fixed cores for the SDK's busiest threads. Left unpinned, IDF pins a task to
+     * whichever core it is on when it first touches the FPU, so the placement was a coin
+     * toss per session. With two-way video connListener (~20% of a core) landed on core 0
+     * next to the Opus encoder and LVGL on some boots: core 0 98% busy, IDLE0 watchdog,
+     * audio and video senders stalled on each other, outbound 11-12 fps; on other boots
+     * it landed on core 1 and both cores sat at 80-90%. Receive path on
+     * core 1 with the video sender; audio sender on core 0 with the rest of the audio. */
+    THREAD_SET_CORE_FOR_NAME("connListener", 1);
+    THREAD_SET_CORE_FOR_NAME("kvsGlobalAudio", 0);
+
     // Initialize the KVS WebRTC SDK
     STATUS status = initKvsWebRtc();
     if (STATUS_FAILED(status)) {
@@ -563,7 +579,9 @@ static WEBRTC_STATUS kvs_pc_create_session(void *pPeerConnectionClient,
     // Initialize TWCC metadata
     session->twcc_metadata.update_lock = MUTEX_CREATE(TRUE);
     session->twcc_metadata.average_packet_loss = 0.0;
-    session->twcc_metadata.current_video_bitrate = 1000000; // 1 Mbps default
+    /* Above the 2.4 GHz ladder's top rung (1 Mbps), so a clean link starts at
+     * full quality; the rate controller clamps to its own ceiling anyway. */
+    session->twcc_metadata.current_video_bitrate = 1200000;
     session->twcc_metadata.current_audio_bitrate = 64000;   // 64 kbps default
     session->twcc_metadata.last_adjustment_time_ms = 0;
 
@@ -614,6 +632,9 @@ static WEBRTC_STATUS kvs_pc_create_session(void *pPeerConnectionClient,
     UINT32 old_count = client_data->session_count;
     client_data->session_count++;
     DLOGI("Session count %" PRIu32 " -> %" PRIu32 " (peer: %s)", old_count, client_data->session_count, peer_id);
+    if (old_count > 0) {
+        video_rate_ctrl_note_peer_joined(kvs_media_get_video_rate_ctrl());
+    }
 
     // Start global media threads when first session is created
     if (client_data->session_count == 1 && !client_data->global_media_started) {
@@ -765,6 +786,14 @@ static WEBRTC_STATUS kvs_pc_destroy_session(void *pSession)
             session->client->session_count--;
             ESP_LOGI(TAG, "Explicit destroy: Session count %" PRIu32 " -> %" PRIu32 " (removed peer: %s)",
                      old_count, session->client->session_count, session->peer_id);
+            /* The sender measures one frame's write to every peer. A viewer that
+             * vanished (phone changed network) stalls that write until ICE gives up
+             * on it, ~20 s, and the rate ladder descends to its floor and bars those
+             * rungs for a minute each. With that peer gone the bar is stale: let the
+             * remaining session climb back at the normal 3 s cadence. */
+            if (session->client->session_count > 0) {
+                video_rate_ctrl_note_peer_left(kvs_media_get_video_rate_ctrl());
+            }
         }
 
         // Stop global media threads when last session is destroyed
@@ -1164,6 +1193,9 @@ static VOID onConnectionStateChangeHandler(UINT64 customData, RTC_PEER_CONNECTIO
             peer_state = WEBRTC_PEER_STATE_CONNECTED;
             ESP_LOGI(TAG, "Media started for peer=%s", session->peer_id);
             ATOMIC_STORE_BOOL(&session->media_started, TRUE);
+            if (!session->playback_active) {
+                kvs_media_arm_keyframe_for_viewer();
+            }
             // Latched for the liveness watchdog: last_kvs_state is current state, so
             // any later re-entry into CONNECTING (SDK bump, restartIce) would other-
             // wise make an established session look like it never connected.
@@ -1195,6 +1227,81 @@ static VOID onConnectionStateChangeHandler(UINT64 customData, RTC_PEER_CONNECTIO
                 CHK_STATUS(peerConnectionGetMetrics(session->peer_connection, &session->pc_metrics));
                 CHK_STATUS(iceAgentGetMetrics(session->peer_connection, &session->ice_metrics));
                 ESP_LOGD(TAG, "Collected peer connection metrics");
+            }
+            /* Relay-path bitrate cap: a TURN-relayed selected pair (hotspot +
+             * cellular topologies) is the tightest link, so cap the encoder for
+             * it; direct/host/srflx pairs clear the cap. Only lowers, and only
+             * for the relayed session, so LAN and direct-P2P are unaffected. */
+            {
+                RtcStats cand = { 0 };
+                cand.requestedTypeOfStats = RTC_STATS_TYPE_LOCAL_CANDIDATE;
+                bool relay = false;
+                if (rtcPeerConnectionGetMetrics(session->peer_connection, NULL, &cand) == STATUS_SUCCESS) {
+                    relay = (STRNCMP(cand.rtcStatsObject.localIceCandidateStats.candidateType, "relay", 5) == 0);
+                }
+                /* For a relay, the TURN server and how we reach it: TURN over TCP/TLS puts
+                 * head-of-line blocking under every RTP packet, and only this line tells
+                 * the two apart in a field log. */
+                ESP_LOGI(TAG, "peer %s selected local candidate: %s %s:%d (relay over %s, server %s)", session->peer_id,
+                         cand.rtcStatsObject.localIceCandidateStats.candidateType,
+                         cand.rtcStatsObject.localIceCandidateStats.address,
+                         (int) cand.rtcStatsObject.localIceCandidateStats.port,
+                         relay ? cand.rtcStatsObject.localIceCandidateStats.relayProtocol : "-",
+                         cand.rtcStatsObject.localIceCandidateStats.url);
+                bool local_host = (STRNCMP(cand.rtcStatsObject.localIceCandidateStats.candidateType, "host", 4) == 0);
+                /* Host on both ends = same LAN; the rate controller may start at full rate
+                 * there. The struct is reused: RtcStats is KB-sized. */
+                bool remote_host = false;
+                MEMSET(&cand, 0, SIZEOF(cand));
+                cand.requestedTypeOfStats = RTC_STATS_TYPE_REMOTE_CANDIDATE;
+                if (rtcPeerConnectionGetMetrics(session->peer_connection, NULL, &cand) == STATUS_SUCCESS) {
+                    remote_host = (STRNCMP(cand.rtcStatsObject.remoteIceCandidateStats.candidateType, "host", 4) == 0);
+                    ESP_LOGI(TAG, "peer %s selected remote candidate: %s %s:%d", session->peer_id,
+                             cand.rtcStatsObject.remoteIceCandidateStats.candidateType,
+                             cand.rtcStatsObject.remoteIceCandidateStats.address,
+                             (int) cand.rtcStatsObject.remoteIceCandidateStats.port);
+                }
+                video_rate_ctrl_handle_t vrate = kvs_media_get_video_rate_ctrl();
+                if (vrate != NULL) {
+                    video_rate_ctrl_set_relay_cap_bps(vrate, relay ? KVS_RELAY_BITRATE_CAP_BPS : 0);
+                    /* A host candidate on the phone's side can only have been reached
+                     * from the same LAN (a private address is unroutable otherwise), so
+                     * it marks the LAN path even when our own side was nominated through
+                     * its reflexive address (router hairpin). */
+                    video_rate_ctrl_set_lan_path(vrate, !relay && (local_host || remote_host));
+                }
+                /* The sender-side estimate starts at 1.2 Mbps and climbs 8% a second on a
+                 * clean link, and its first value becomes the controller's ceiling before
+                 * adaptation is even enabled - so a LAN session that was meant to start at
+                 * the top rung began at L3 and spent 15 s climbing. On a
+                 * host-reachable path the ladder's own top rung is the only sensible
+                 * start; a real loss or delay event cuts it within a second. */
+                if (!relay && (local_host || remote_host) && IS_VALID_MUTEX_VALUE(session->twcc_metadata.update_lock)) {
+                    UINT64 ladderMax = video_rate_ctrl_max_bitrate_bps();
+                    if (ladderMax != 0) {
+                        MUTEX_LOCK(session->twcc_metadata.update_lock);
+                        if (session->twcc_metadata.current_video_bitrate < ladderMax) {
+                            session->twcc_metadata.current_video_bitrate = ladderMax + ladderMax / 5;
+                        }
+                        MUTEX_UNLOCK(session->twcc_metadata.update_lock);
+                        ESP_LOGI(TAG, "peer %s on the LAN: bandwidth estimate starts at the ladder top",
+                                 session->peer_id);
+                    }
+                }
+                session->ice_path = relay ? KVS_ICE_PATH_RELAY
+                    : local_host ? KVS_ICE_PATH_HOST : KVS_ICE_PATH_DIRECT;
+                UINT16 live_max = kvs_media_live_max_delay_ms(session->ice_path);
+                /* CONNECTED again after an ICE recovery keeps a ceiling already raised
+                 * for this viewer's round-trip (see KVS_LIVE_RTT_MARGIN_MS). */
+                if (session->ice_path != KVS_ICE_PATH_HOST && session->live_max_delay_ms > live_max) {
+                    live_max = session->live_max_delay_ms;
+                }
+                session->live_max_delay_ms = live_max;
+                if (!session->playback_active && session->video_transceiver != NULL) {
+                    transceiverSetPlayoutDelay(session->video_transceiver, 0, live_max);
+                    ESP_LOGI(TAG, "peer %s live: playout delay 0..%u ms (path %u)", session->peer_id,
+                             (unsigned) live_max, (unsigned) session->ice_path);
+                }
             }
             break;
         case RTC_PEER_CONNECTION_STATE_DISCONNECTED:
@@ -1375,14 +1482,27 @@ static VOID onDataChannelHandler(UINT64 customData, PRtcDataChannel pRtcDataChan
         return;
     }
 
-    ESP_LOGD(TAG, "Data channel created for peer: %s", session->peer_id);
+    ESP_LOGI(TAG, "Remote data channel '%s' opened for peer: %s", pRtcDataChannel->name, session->peer_id);
 
     // Store the data channel
     session->data_channel = pRtcDataChannel;
     session->data_channel_ready = TRUE;
 
-    DLOGI("New DataChannel has been opened %s \n", pRtcDataChannel->name);
+    // A viewer that opens "rec-playback" wants recorded media only: keep the
+    // live fan-out away from this session from the first frame (no uplink
+    // spent on video it will never show). rec.live / playback end clear it.
+    if (STRCMP(pRtcDataChannel->name, "rec-playback") == 0) {
+        session->playback_active = TRUE;
+        ESP_LOGI(TAG, "peer %s is playback-only", session->peer_id);
+    }
+
     dataChannelOnMessage(pRtcDataChannel, customData, kvs_onDataChannelMessage);
+
+    // Remote channels never pass through kvs_onDataChannelOpen; tell the app here.
+    if (g_data_channel_callbacks.callbacks_registered && g_data_channel_callbacks.onOpen != NULL) {
+        app_webrtc_rtc_on_open_t app_open = (app_webrtc_rtc_on_open_t)(void*)g_data_channel_callbacks.onOpen;
+        app_open(g_data_channel_callbacks.customData, pRtcDataChannel, session->peer_id);
+    }
 #else
     ESP_LOGI(TAG, "Data channel support is disabled");
 #endif
@@ -1574,17 +1694,19 @@ static WEBRTC_STATUS kvs_pc_set_data_channel_callbacks(void *pSession,
                                                        uint64_t customData)
 {
     STATUS retStatus = STATUS_SUCCESS;
-    kvs_pc_session_t *session = NULL;
+    kvs_pc_session_t *session = (kvs_pc_session_t *)pSession;
 
-    CHK(pSession != NULL, STATUS_NULL_ARG);
-    session = (kvs_pc_session_t *)pSession;
-
-    // Override the effective config for this session
-    session->effective_dc_config.onOpen = onOpen;
-    session->effective_dc_config.onMessage = onMessage;
-    session->effective_dc_config.customData = customData;
-    // Note: onClose is not set by this override API for backward compatibility yet
-    session->has_session_dc_config = TRUE;  // Mark as having session-specific config
+    /* pSession == NULL updates only the global registry, which every session's
+     * data channel consults. That is what "register for all peers" needs; it
+     * must not be given the client handle, whose layout is not a session. */
+    if (session != NULL) {
+        // Override the effective config for this session
+        session->effective_dc_config.onOpen = onOpen;
+        session->effective_dc_config.onMessage = onMessage;
+        session->effective_dc_config.customData = customData;
+        // Note: onClose is not set by this override API for backward compatibility yet
+        session->has_session_dc_config = TRUE;  // Mark as having session-specific config
+    }
 
     // Update global callbacks for immediate effect
     g_data_channel_callbacks.callbacks_registered = TRUE;
@@ -1597,10 +1719,6 @@ static WEBRTC_STATUS kvs_pc_set_data_channel_callbacks(void *pSession,
     ESP_LOGD(TAG, "  - onMessage callback: %p", (void *)onMessage);
     ESP_LOGD(TAG, "  - customData: 0x%llx", (unsigned long long)customData);
 
-CleanUp:
-    if (STATUS_FAILED(retStatus)) {
-        ESP_LOGE(TAG, "Failed to set data channel callbacks: 0x%08" PRIx32, (UINT32) retStatus);
-    }
     return retStatus;
 }
 
@@ -1628,13 +1746,13 @@ static WEBRTC_STATUS kvs_pc_send_data_channel_message(void *pSession,
     CHK(pDataChannel != NULL, STATUS_INVALID_OPERATION);
     CHK(session->data_channel_ready, STATUS_SOCKET_CONNECTION_NOT_READY_TO_SEND);
 
-    ESP_LOGI(TAG, "Sending data channel message to peer: %s (len=%" PRIu32 ", binary=%s)",
+    ESP_LOGD(TAG, "Sending data channel message to peer: %s (len=%" PRIu32 ", binary=%s)",
              session->peer_id, messageLen, isBinary ? "yes" : "no");
 
     // Send the message
     CHK_STATUS(dataChannelSend(pDataChannel, isBinary, (PBYTE)pMessage, messageLen));
 
-    ESP_LOGI(TAG, "Data channel message sent successfully");
+    ESP_LOGD(TAG, "Data channel message sent successfully");
 
 CleanUp:
     if (STATUS_FAILED(retStatus)) {
@@ -1838,6 +1956,9 @@ static STATUS kvs_setupMediaTracks(kvs_pc_session_t* session)
     STRCPY(videoTrack.streamId, "myKvsVideoStream");
     STRCPY(videoTrack.trackId, "myVideoTrack");
     CHK_STATUS(addTransceiver(session->peer_connection, &videoTrack, &videoRtpTransceiverInit, &session->video_transceiver));
+    /* Live from the first packet: bound the viewer's jitter buffer (the path is
+     * not known yet, so the wider ceiling; tightened once ICE settles). */
+    transceiverSetPlayoutDelay(session->video_transceiver, 0, KVS_LIVE_MAX_DELAY_WAN_MS);
 
     /* Advertise an H.264 level that actually covers what we send.
      *
@@ -2287,6 +2408,44 @@ static VOID kvs_audioBandwidthEstimationHandler(UINT64 customData, DOUBLE maximu
 }
 
 #if KVS_ENABLE_SENDER_BANDWIDTH_ESTIMATION
+/* Live ceiling a round-trip asks for: RTT + margin, up to the next 50 ms, kept
+ * between the path's default and the cap. */
+static UINT16 kvs_live_delay_for_rtt(UINT32 rtt_ms, UINT16 floor_ms)
+{
+    UINT32 want = ((rtt_ms + KVS_LIVE_RTT_MARGIN_MS + 49) / 50) * 50;
+    want = MIN(want, (UINT32) KVS_LIVE_MAX_DELAY_WAN_CAP_MS);
+    return (UINT16) MAX(want, (UINT32) floor_ms);
+}
+
+/* Set a viewer's live playout-delay ceiling. Under statsLock so it orders with
+ * kvs_media_session_set_playback(): a viewer playing a recording keeps the playback
+ * buffer and picks this ceiling up when it returns to live. Called from the RTCP
+ * path with no SDK lock held; the wait is at most one frame write. */
+static void kvs_set_live_delay(kvs_pc_session_t *session, UINT16 max_ms, UINT32 rtt_ms)
+{
+    kvs_pc_client_t *client = session->client;
+    if (client == NULL || !IS_VALID_MUTEX_VALUE(client->statsLock)) {
+        return;
+    }
+    UINT16 was = 0;
+    BOOL changed = FALSE, applied = FALSE;
+    MUTEX_LOCK(client->statsLock);
+    if (max_ms != session->live_max_delay_ms) {
+        was = session->live_max_delay_ms;
+        session->live_max_delay_ms = max_ms;
+        changed = TRUE;
+        if (!session->playback_active && session->video_transceiver != NULL) {
+            applied = STATUS_SUCCEEDED(transceiverSetPlayoutDelay(session->video_transceiver, 0, max_ms));
+        }
+    }
+    MUTEX_UNLOCK(client->statsLock);
+    if (changed) {
+        ESP_LOGI(TAG, "peer %s live: playout delay ceiling %u -> %u ms (rtt %" PRIu32 " ms, path %u)%s",
+                 session->peer_id, (unsigned) was, (unsigned) max_ms, rtt_ms, (unsigned) session->ice_path,
+                 applied ? "" : ", applies when playback ends");
+    }
+}
+
 /**
  * @brief KVS TWCC bandwidth estimation handler - equivalent to sampleSenderBandwidthEstimationHandler
  */
@@ -2325,6 +2484,9 @@ static VOID kvs_senderBandwidthEstimationHandler(UINT64 customData, UINT32 txByt
     timeDiff = currentTimeMs - session->twcc_metadata.last_adjustment_time_ms;
 
     #define TWCC_BITRATE_ADJUSTMENT_INTERVAL_MS 1000  // 1 second
+    #define TWCC_VIEWER_REPORT_FRESH_MS         5000  // receiver reports older than this do not steer
+    #define TWCC_LOSS_RECOVER_PCT               2.0   // at or below: climb
+    #define TWCC_LOSS_CUT_PCT                   8.0   // above: back off
     if (timeDiff < TWCC_BITRATE_ADJUSTMENT_INTERVAL_MS) {
         return; // Too soon for another adjustment
     }
@@ -2333,21 +2495,116 @@ static VOID kvs_senderBandwidthEstimationHandler(UINT64 customData, UINT32 txByt
         return;
     }
 
+    /* Which loss figure to act on. The TWCC counts above treat every packet the
+     * viewer had not acknowledged by feedback time as lost, so on a LAN with a
+     * 40-90 ms RTT they read 20-45% "loss" while the viewer's RTCP receiver
+     * reports and the NACK counter show none (the ceiling fell
+     * from 1 Mbps to 216 kbps in 8 s on a host-host pair and never climbed
+     * back). The receiver reports are what libwebrtc itself computes, so they
+     * steer; TWCC only shows in the log. Until the first report lands the
+     * estimate holds. */
+    UINT32 viewerLossTenths = 0, viewerNack = 0, viewerAgeMs = 0;
+    UINT64 viewerReport = 0;
+    BOOL haveViewer = kvs_media_get_viewer_loss(&viewerLossTenths, &viewerNack, &viewerAgeMs, &viewerReport) &&
+                      viewerAgeMs < TWCC_VIEWER_REPORT_FRESH_MS;
+    DOUBLE lossPct = haveViewer ? (DOUBLE) viewerLossTenths / 10.0 : -1.0;
+
     MUTEX_LOCK(session->twcc_metadata.update_lock);
     videoBitrate = session->twcc_metadata.current_video_bitrate;
     audioBitrate = session->twcc_metadata.current_audio_bitrate;
+    UINT64 prevVideoBitrate = videoBitrate;
+    /* fractionLost covers one RR interval. The sample is refreshed every 2 s but
+     * this handler runs on every TWCC feedback (~1/s), so one report used to be
+     * acted on two or three times: a single RR of 96% took the ceiling from
+     * 1258 to 100 kbps in three cuts. Each report cuts at most once. */
+    BOOL newReport = haveViewer && viewerReport != session->twcc_metadata.last_viewer_report;
+    if (haveViewer) {
+        session->twcc_metadata.last_viewer_report = viewerReport;
+    }
 
-    // Adjust bitrate based on packet loss
-    if (session->twcc_metadata.average_packet_loss <= 5.0) {
-        // Low packet loss - increase bitrate by 5%
-        videoBitrate = (UINT64)(videoBitrate * 1.05);
+    /* Delay as a congestion signal. A link whose queue is filling shows it as round-trip
+     * growth long before it shows loss: on a hotspot path the viewer's RTT
+     * sat at 4-7 s with loss reports swinging 0-50%, and the loss rule alone cut once
+     * and climbed straight back. Baseline is the lowest RTT seen this session; above
+     * 2x baseline + 150 ms the estimate comes down 15% a second, above 1 s it halves,
+     * and neither rule lets it climb. */
+    #define TWCC_RTT_BLOAT_MIN_MS   150
+    #define TWCC_RTT_SEVERE_MS      1000
+    /* Two consecutive fresh reports, not one: a cellular hotspot showed a
+     * 1-2.4 s round-trip once every 20-30 s at any bitrate, 258 kbps included, with no
+     * loss. Reacting to each spike parked the stream at the floor rung for nothing;
+     * sustained bloat is what the rate causes, and that shows in report after report. */
+    #define TWCC_RTT_STRIKES        2
+    UINT32 viewerRttMs = haveViewer ? kvs_media_get_viewer_rtt_ms() : 0;
+    BOOL rttBloated = FALSE, rttSevere = FALSE;
+    if (haveViewer && viewerRttMs > 0) {
+        if (session->twcc_metadata.min_rtt_ms == 0 || viewerRttMs < session->twcc_metadata.min_rtt_ms) {
+            session->twcc_metadata.min_rtt_ms = viewerRttMs;
+        }
+        UINT32 bloatAt = 2 * session->twcc_metadata.min_rtt_ms + TWCC_RTT_BLOAT_MIN_MS;
+        if (newReport) {
+            session->twcc_metadata.rtt_strikes = (viewerRttMs > bloatAt) ? session->twcc_metadata.rtt_strikes + 1 : 0;
+        }
+        if (session->twcc_metadata.rtt_strikes >= TWCC_RTT_STRIKES) {
+            rttBloated = TRUE;
+            rttSevere = viewerRttMs > TWCC_RTT_SEVERE_MS;
+        }
+    }
+
+    /* Live jitter-buffer ceiling from the sustained round-trip (KVS_LIVE_RTT_MARGIN_MS).
+     * Applied after the estimate lock is released: it takes statsLock. */
+    UINT16 liveDelaySet = 0;
+    if (newReport && viewerRttMs > 0) {
+        UINT32 prevRtt = session->twcc_metadata.prev_rtt_ms;
+        session->twcc_metadata.prev_rtt_ms = viewerRttMs;
+        uint8_t path = session->ice_path;
+        if (prevRtt > 0 && (path == KVS_ICE_PATH_DIRECT || path == KVS_ICE_PATH_RELAY)) {
+            UINT16 cur = session->live_max_delay_ms;
+            UINT16 floorMs = kvs_media_live_max_delay_ms(path);
+            UINT16 sustained = kvs_live_delay_for_rtt(MIN(prevRtt, viewerRttMs), floorMs);
+            UINT16 thisReport = kvs_live_delay_for_rtt(viewerRttMs, floorMs);
+            if (sustained > cur) {
+                liveDelaySet = sustained;
+                session->twcc_metadata.live_low_streak = 0;
+            } else if (thisReport < cur) {
+                UINT32 n = ++session->twcc_metadata.live_low_streak;
+                session->twcc_metadata.live_low_want = (n == 1) ? thisReport
+                                                                : MAX(session->twcc_metadata.live_low_want, thisReport);
+                if (n >= KVS_LIVE_LOWER_REPORTS) {
+                    liveDelaySet = session->twcc_metadata.live_low_want;
+                    session->twcc_metadata.live_low_streak = 0;
+                }
+            } else {
+                session->twcc_metadata.live_low_streak = 0;
+            }
+        }
+    }
+
+    if (rttSevere && newReport) {
+        videoBitrate = (UINT64)(videoBitrate * 0.6);
+    } else if (rttBloated && newReport) {
+        videoBitrate = (UINT64)(videoBitrate * 0.85);
+    } else if (rttBloated) {
+        /* Hold between reports: no climb while the round-trip is bloated. */
+    } else if (!haveViewer) {
+        /* No fresh receiver report. Holding here left the ceiling at the floor for
+         * as long as the reports stayed stale; creep up instead while the TWCC
+         * counts (inflated by in-flight packets, but still a ceiling on real
+         * loss) and the NACK counter say the link is quiet. */
+        if (session->twcc_metadata.average_packet_loss <= 5.0 && viewerNack == 0) {
+            videoBitrate = (UINT64)(videoBitrate * 1.03);
+        }
+    } else if (lossPct <= TWCC_LOSS_RECOVER_PCT) {
+        /* Clean link: climb 8% a second (max rungs are the real ceiling). */
+        videoBitrate = (UINT64)(videoBitrate * 1.08);
         audioBitrate = (UINT64)(audioBitrate * 1.05);
-    } else {
-        // High packet loss - reduce bitrate by percentage lost
-        DOUBLE reductionFactor = 1.0 - (session->twcc_metadata.average_packet_loss / 100.0);
+    } else if (lossPct > TWCC_LOSS_CUT_PCT && newReport) {
+        /* libwebrtc's loss-based rule: back off by half the loss fraction. */
+        DOUBLE reductionFactor = 1.0 - (lossPct / 100.0) * 0.5;
         videoBitrate = (UINT64)(videoBitrate * reductionFactor);
         audioBitrate = (UINT64)(audioBitrate * reductionFactor);
     }
+    /* Between the two thresholds the estimate holds. */
 
     // Apply limits
     #define MIN_VIDEO_BITRATE 100000   // 100 kbps
@@ -2355,7 +2612,12 @@ static VOID kvs_senderBandwidthEstimationHandler(UINT64 customData, UINT32 txByt
     #define MIN_AUDIO_BITRATE 32000    // 32 kbps
     #define MAX_AUDIO_BITRATE 128000   // 128 kbps
 
-    videoBitrate = MAX(MIN_VIDEO_BITRATE, MIN(MAX_VIDEO_BITRATE, videoBitrate));
+    /* The estimate cannot usefully exceed the ladder's top rung: letting it climb
+     * to 5 Mbps meant a real loss event needed four cuts before the first one
+     * reached the encoder. Hold it 20% above the rung instead, so one cut acts. */
+    UINT64 ladderMax = video_rate_ctrl_max_bitrate_bps();
+    UINT64 maxVideo = (ladderMax != 0) ? MIN((UINT64) MAX_VIDEO_BITRATE, ladderMax + ladderMax / 5) : MAX_VIDEO_BITRATE;
+    videoBitrate = MAX(MIN_VIDEO_BITRATE, MIN(maxVideo, videoBitrate));
     audioBitrate = MAX(MIN_AUDIO_BITRATE, MIN(MAX_AUDIO_BITRATE, audioBitrate));
 
     session->twcc_metadata.current_video_bitrate = videoBitrate;
@@ -2364,15 +2626,27 @@ static VOID kvs_senderBandwidthEstimationHandler(UINT64 customData, UINT32 txByt
 
     MUTEX_UNLOCK(session->twcc_metadata.update_lock);
 
+    if (liveDelaySet != 0) {
+        kvs_set_live_delay(session, liveDelaySet, viewerRttMs);
+    }
+
     /* Hand the estimate to kvs_media, which owns the controller and decides what to do
      * with it: the value becomes the controller's network ceiling, and the first report of
      * a session also switches the controller on. Reporting and that policy are kept apart
      * deliberately - this callback knows the network, kvs_media knows the encoder. */
     kvs_media_report_network_estimate_bps((uint32_t) videoBitrate);
 
-    ESP_LOGD(TAG, "TWCC adjustment for peer %s: loss=%.2f%%, video=%lluKbps, audio=%lluKbps",
-             session->peer_id, session->twcc_metadata.average_packet_loss,
-             (unsigned long long) (videoBitrate / 1000), (unsigned long long) (audioBitrate / 1000));
+    if (videoBitrate < prevVideoBitrate) {
+        ESP_LOGI(TAG, "TWCC ceiling cut for %s: viewer loss %.1f%% (nack %" PRIu32 "/2s), rtt %" PRIu32 " ms (min %" PRIu32 "), "
+                      "twcc loss %.1f%%, video %llu -> %llu kbps",
+                 session->peer_id, lossPct, viewerNack, viewerRttMs, session->twcc_metadata.min_rtt_ms,
+                 session->twcc_metadata.average_packet_loss,
+                 (unsigned long long) (prevVideoBitrate / 1000), (unsigned long long) (videoBitrate / 1000));
+    } else {
+        ESP_LOGD(TAG, "TWCC adjustment for peer %s: viewer loss=%.1f%%, twcc loss=%.2f%%, video=%lluKbps, audio=%lluKbps",
+                 session->peer_id, lossPct, session->twcc_metadata.average_packet_loss,
+                 (unsigned long long) (videoBitrate / 1000), (unsigned long long) (audioBitrate / 1000));
+    }
 }
 #endif // KVS_ENABLE_SENDER_BANDWIDTH_ESTIMATION
 

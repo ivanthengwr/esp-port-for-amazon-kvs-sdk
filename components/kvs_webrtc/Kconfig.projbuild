@@ -27,6 +27,21 @@ menu "KVS WebRTC Configuration"
         select MBEDTLS_X509_CREATE_C
         select MBEDTLS_X509_CRT_WRITE_C
 
+    config KVS_WEBRTC_RELAY_BITRATE_CAP_KBPS
+        int "Video bitrate cap while the selected ICE pair is a TURN relay (kbps, 0 = none)"
+        default 0
+        range 0 10000
+        help
+            A hard ceiling on the rate ladder for a session whose own selected
+            candidate is a TURN relay. 0 (default) leaves relayed sessions to the
+            adaptive controls that govern every path: the send-latency ladder, the
+            TWCC estimate and the viewer's receiver-report loss. A fixed 600 kbps
+            was applied before those controls existed and held a relayed session
+            on a shared Wi-Fi network at 20 fps / 524 kbps with 0% loss
+            while the same link carried 1 Mbps at 25 fps on a reflexive pair. Set
+            it for a deployment whose relayed leg is known to be tight (phone on
+            a cellular hotspot) and that would rather start low than adapt down.
+
     config ENABLE_DATA_CHANNEL
         bool "Enable Data channel support using usrsctp"
         default y
@@ -57,6 +72,12 @@ menu "KVS WebRTC Configuration"
             e.g. at high bitrates over Wi-Fi. Each slot holds one encoded frame
             in PSRAM; while sends stall every slot can hold a key frame, so 16
             slots can take several MB at 1080p.
+
+            A camera on a 2.4 GHz uplink wants 8: a keyframe write there can
+            take 60-100 ms, and three slots overflowed on a single slow send,
+            a dropped frame plus a forced IDR, after which a phone's hardware
+            decoder started holding frames (decode time 20 -> 300 -> 860 ms,
+            never recovering). Eight slots is 320 ms of backlog at 25 fps.
 
     config KVS_WEBRTC_MEDIA_DIAG_LOG
         bool "Verbose media diagnostics (per-frame FPS/drop-reason + PTS logs)"

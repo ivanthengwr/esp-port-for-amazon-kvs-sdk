@@ -214,6 +214,44 @@ PUBLIC_API TID defaultGetThreadId()
 #endif
 }
 
+/* Core affinity by thread name. The KVS thread API has no core parameter and most of
+ * its threads should stay unpinned, but the media senders are the two biggest CPU
+ * users on the camera and the SMP scheduler was stacking them on core 0 with the
+ * audio encoder, the hosted link and lwIP (core 0 at 93-100%, task watchdog every 15 s)
+ * while core 1 sat half idle. A caller registers (name, core) before
+ * creating the thread; up to four entries. */
+#define THREAD_PIN_SLOTS 4
+static struct {
+    CHAR  name[32];
+    INT32 core;
+} s_threadPins[THREAD_PIN_SLOTS];
+
+PUBLIC_API VOID defaultSetThreadCoreForName(PCHAR threadName, INT32 core)
+{
+    if (threadName == NULL) {
+        return;
+    }
+    for (UINT32 i = 0; i < THREAD_PIN_SLOTS; i++) {
+        if (s_threadPins[i].name[0] == '\0' || STRCMP(s_threadPins[i].name, threadName) == 0) {
+            STRNCPY(s_threadPins[i].name, threadName, SIZEOF(s_threadPins[i].name) - 1);
+            s_threadPins[i].core = core;
+            return;
+        }
+    }
+}
+
+static INT32 threadCoreForName(PCHAR threadName)
+{
+    if (threadName != NULL) {
+        for (UINT32 i = 0; i < THREAD_PIN_SLOTS; i++) {
+            if (s_threadPins[i].name[0] != '\0' && STRCMP(s_threadPins[i].name, threadName) == 0) {
+                return s_threadPins[i].core;
+            }
+        }
+    }
+    return -1;
+}
+
 STATUS defaultCreateThreadPriWithCaps(PTID pThreadId, PCHAR threadName, UINT32 threadSize, UINT32 caps, BOOL joinable, startRoutine start, UINT32 prio, PVOID args)
 {
     STATUS retStatus = STATUS_SUCCESS;
@@ -264,6 +302,12 @@ STATUS defaultCreateThreadPriWithCaps(PTID pThreadId, PCHAR threadName, UINT32 t
 
     if (prio != 0) {
         pthread_cfg.prio = prio;
+    }
+    {
+        INT32 core = threadCoreForName(threadName);
+        if (core >= 0) {
+            pthread_cfg.pin_to_core = core;
+        }
     }
 
     DLOGD("pthread_cfg.thread_name: %s", pthread_cfg.thread_name);

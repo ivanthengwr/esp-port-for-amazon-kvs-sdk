@@ -51,6 +51,9 @@ extern exitThread globalExitThread;
 #define THREAD_CREATE_EX     globalCreateThreadEx
 #define THREAD_CREATE_EX_EXT globalCreateThreadExExt
 #define THREAD_CREATE_EX_PRI globalCreateThreadExPri
+/* Pin threads created later with this name to a core (-1 = any). See thread.c. */
+PUBLIC_API VOID defaultSetThreadCoreForName(PCHAR threadName, INT32 core);
+#define THREAD_SET_CORE_FOR_NAME defaultSetThreadCoreForName
 #define THREAD_JOIN          globalJoinThread
 #define THREAD_SLEEP         globalThreadSleep
 #define THREAD_SLEEP_UNTIL   globalThreadSleepUntil

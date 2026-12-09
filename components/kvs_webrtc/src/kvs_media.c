@@ -21,10 +21,12 @@
 
 #include <inttypes.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "sdkconfig.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "kvs_media.h"
+#include "kvs_media_ext.h"
 #include "kvs_webrtc_internal.h"  // For session structure access
 #include "media_stream.h"
 #include "video_sink.h"
@@ -92,6 +94,23 @@ static struct {
 static volatile ATOMIC_BOOL g_sender_wait_for_idr = TRUE;
 static UINT32 g_sender_resync_skipped;
 
+/* statsLock contention on the dispatch path (kvs_iterate_sessions_send_frame): how
+ * often a frame had to wait for the lock, the longest wait, and the frames dropped
+ * because the wait ran out. Reported in the 2 s "tx send" line. */
+/* 60 ms, not one frame interval: a 41 KB keyframe write (2 Mbps ceiling, srflx path)
+ * holds the lock 45-57 ms, and at 40 ms the audio sender lost a frame behind every
+ * one of them. */
+#define DISPATCH_LOCK_WAIT_MS 60
+static UINT32 s_dispatch_lock_waits;
+static UINT32 s_dispatch_lock_wait_max_ms;
+static UINT32 s_dispatch_lock_drops;
+/* How long the last VIDEO dispatch waited for statsLock. Written and read only by the
+ * video sender thread. Subtracted from the send time the rate ladder sees: waiting
+ * behind the audio sender is local contention, not the network, and with two-way
+ * video those 10-60 ms waits held the ladder at 12 fps over a clean link
+ * (0% loss, normal RTT). The "tx send" line keeps the raw time. */
+static UINT32 s_video_lock_wait_ms;
+
 #define KVS_VIDEO_SINK_QUEUE_DEPTH CONFIG_KVS_WEBRTC_VIDEO_QUEUE_DEPTH
 
 /* One PSRAM block per queued frame: this header, then the encoded bytes. Owned by the
@@ -124,6 +143,15 @@ static uint32_t           s_video_sink_drops;
  */
 static video_rate_ctrl_handle_t s_vrate;
 static bool                     s_vrate_twcc_enabled;
+/* Viewer-reported link health, refreshed by the 2 s "tx video" window from the
+ * RTCP receiver reports (fractionLost) and the NACK counter. This is the loss
+ * figure the TWCC bandwidth handler trusts: the SDK's own TWCC packet counts
+ * treat packets still in flight at feedback time as lost. */
+static _Atomic uint32_t         s_viewer_loss_tenths;   /* fractionLost * 1000 */
+static _Atomic uint32_t         s_viewer_nack_2s;
+static _Atomic int64_t          s_viewer_report_us;     /* 0 = nothing received yet */
+static _Atomic uint32_t         s_viewer_rtt_ms;        /* RTCP round-trip time of the last report */
+static _Atomic uint64_t         s_viewer_report_seq;    /* reportsReceived behind the sample */
 
 static void kvs_video_sink_on_frame(const video_frame_t *frame, void *user)
 {
@@ -144,7 +172,9 @@ static void kvs_video_sink_on_frame(const video_frame_t *frame, void *user)
     memcpy(item->data, frame->buffer, frame->len);
 
     /* Never waits for room: this runs on the encoder task and must not block. */
-    if (message_queue_add(s_video_q, item, (int) (sizeof(*item) + frame->len)) != ESP_OK) {
+    esp_err_t queued = message_queue_add(s_video_q, item, (int) (sizeof(*item) + frame->len));
+    video_rate_ctrl_report_send_backlog((uint32_t) message_queue_get_count(s_video_q));
+    if (queued != ESP_OK) {
         heap_caps_free(item);
         s_video_sink_drops++;
 
@@ -171,6 +201,7 @@ static void kvs_video_q_drain(void)
     while (message_queue_get_next_wait(s_video_q, &item, &len, 0) == ESP_OK) {
         heap_caps_free(item);
     }
+    video_rate_ctrl_report_send_backlog(0);
 }
 
 // Sample file fallback settings
@@ -183,6 +214,29 @@ static void kvs_video_q_drain(void)
 // Functions exported in kvs_media.h
 
 /* Global media thread functions - following KVS official pattern */
+static kvs_media_frame_sink_t s_frame_sink;
+static void *s_frame_sink_ctx;
+
+void kvs_media_set_frame_sink(kvs_media_frame_sink_t sink, void *ctx)
+{
+    s_frame_sink_ctx = ctx;
+    s_frame_sink = sink;
+}
+
+uint64_t kvs_media_now_100ns(void)
+{
+    return esp_timer_get_time() * HUNDREDS_OF_NANOS_IN_A_MICROSECOND;
+}
+
+/* Origin of each live track's presentation timeline, in 100 ns units of the esp_timer
+ * clock: the video sender stamps frames relative to the first capture timestamp of its
+ * run, the audio sender relative to its start time. kvs_media_session_write_frame()
+ * subtracts these so a recording played into the same transceivers continues the live
+ * timeline instead of jumping to absolute uptime and back (the viewer's
+ * jitter buffer sat at 750 ms for the rest of the session after playback -> live). */
+static _Atomic uint64_t s_video_pts_origin_100ns;
+static _Atomic uint64_t s_audio_pts_origin_100ns;
+
 static PVOID kvs_global_video_sender_thread(PVOID args);
 static PVOID kvs_global_audio_sender_thread(PVOID args);
 static STATUS kvs_iterate_sessions_send_frame(Frame* frame, BOOL is_video);
@@ -381,6 +435,14 @@ static PVOID kvs_global_video_sender_thread(PVOID args)
     startTime = esp_timer_get_time() * HUNDREDS_OF_NANOS_IN_A_MICROSECOND;
     UINT64 video_frame_index = 0;  /* Local frame counter for video */
     last_send_time_us = 0; // Initialize frame timing
+    /* RTP time comes from the CAPTURE timestamp the encoder stamped on the frame,
+     * not from the moment this loop got round to it: a stall here (560 ms every
+     * 1.2 s was seen) used to bunch the next frames' timestamps,
+     * and the viewer, which schedules playout by timestamp, then held and dropped
+     * frames for the rest of the session. */
+    UINT64 capture_base_us = 0, prev_capture_us = 0;
+    INT64 prev_loop_us = 0;
+    UINT32 stall_logs = 0;
 
     while (!ATOMIC_LOAD_BOOL(&g_global_media.terminated)) {
         BOOL frame_available = FALSE;
@@ -393,7 +455,9 @@ static PVOID kvs_global_video_sender_thread(PVOID args)
             UINT32 timeout_ms = (UINT32)(frame_duration_100ns / HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
             void *data = NULL;
             int len = 0;
-            if (message_queue_get_next_wait(s_video_q, &data, &len, timeout_ms) == ESP_OK) {
+            esp_err_t got = message_queue_get_next_wait(s_video_q, &data, &len, timeout_ms);
+            video_rate_ctrl_report_send_backlog((uint32_t) message_queue_get_count(s_video_q));
+            if (got == ESP_OK) {
                 video_item = (kvs_video_item_t *) data;
                 if (video_item->len > 0) {
                     frame.frameData = video_item->data;
@@ -411,9 +475,33 @@ static PVOID kvs_global_video_sender_thread(PVOID args)
             video_frame_index++;
             frame.index = (UINT32)video_frame_index;
 
-            /* Use real-time timestamp - matches actual production rate. Not affected by time sync */
-            frame.presentationTs = (esp_timer_get_time() * HUNDREDS_OF_NANOS_IN_A_MICROSECOND) - startTime;
+            if (capture_base_us == 0 || video_item->timestamp < capture_base_us) {
+                capture_base_us = video_item->timestamp;
+                atomic_store(&s_video_pts_origin_100ns, capture_base_us * HUNDREDS_OF_NANOS_IN_A_MICROSECOND);
+            }
+            frame.presentationTs = (video_item->timestamp - capture_base_us) * HUNDREDS_OF_NANOS_IN_A_MICROSECOND;
             frame.decodingTs = frame.presentationTs;
+            {
+                /* Where did the time go: between captures (encoder side) or between
+                 * turns of this loop (sender side)? One line per stall, 20 per session. */
+                INT64 now_us = esp_timer_get_time();
+                INT64 cap_gap = prev_capture_us ? (INT64)(video_item->timestamp - prev_capture_us) : 0;
+                INT64 loop_gap = prev_loop_us ? now_us - prev_loop_us : 0;
+                if ((cap_gap > 150000 || loop_gap > 150000) && stall_logs < 20) {
+                    stall_logs++;
+                    ESP_LOGW(TAG, "video stall: capture gap %lld ms, sender gap %lld ms, queued %u, frame %llu",
+                             (long long)(cap_gap / 1000), (long long)(loop_gap / 1000),
+                             (unsigned)message_queue_get_count(s_video_q), (unsigned long long)video_frame_index);
+                }
+                prev_capture_us = video_item->timestamp;
+                prev_loop_us = now_us;
+            }
+            if (s_frame_sink) {
+                /* Recorder tap: same bytes WebRTC is about to send. */
+                s_frame_sink(frame.trackId == DEFAULT_VIDEO_TRACK_ID, frame.frameData, frame.size,
+                             (frame.flags & FRAME_FLAG_KEY_FRAME) != FRAME_FLAG_NONE,
+                             (uint64_t)esp_timer_get_time(), s_frame_sink_ctx);
+            }
 
             /* TX H.264 NAL accounting on key frames. Inline Annex-B scan
              * rather than cross-component dep on media_stream's h264_nalu_utils.
@@ -538,6 +626,14 @@ static PVOID kvs_global_video_sender_thread(PVOID args)
                 ESP_LOGW(TAG, "Failed to send frame to sessions: 0x%08" PRIx32, (UINT32)send_status);
                 ATOMIC_STORE_BOOL(&g_sender_wait_for_idr, TRUE);   /* hole in the stream: resync on the next key frame */
             }
+            /* A frame that took longer than its interval to write means the queue is
+             * not going to be empty on the next turn, so this loop never blocks in
+             * xQueueReceive(). With two viewers on a slow link that starved IDLE0 for
+             * 5 s and tripped the task watchdog. One tick lets the idle
+             * task and anything lower run; the frame is late already. */
+            if (sendDuration > 40 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND) {
+                THREAD_SLEEP(HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
+            }
 
             // Get end time after send completes
             UINT64 send_end_time_us = esp_timer_get_time();
@@ -546,7 +642,43 @@ static PVOID kvs_global_video_sender_thread(PVOID args)
              * duration is the congestion signal. The controller adjusts
              * target fps (grabber skips frames) and, at the fps floor,
              * encoder bitrate. Supersedes the old fixed-fps send pacing. */
-            video_rate_ctrl_report_send_ms(s_vrate, (uint32_t)(sendDuration / HUNDREDS_OF_NANOS_IN_A_MILLISECOND));
+            {
+                UINT32 net_ms = (UINT32) (sendDuration / HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
+                net_ms = (net_ms > s_video_lock_wait_ms) ? net_ms - s_video_lock_wait_ms : 0;
+                s_video_lock_wait_ms = 0;
+                video_rate_ctrl_report_send_ms(s_vrate, net_ms);
+            }
+
+            /* What the rate ladder is reacting to, every 2 s: one frame's write to
+             * every peer (SRTP + sendto, which blocks while the Wi-Fi coprocessor's
+             * transmit queue is full), its size and how many peers it went to. */
+            {
+                static UINT64 w_start_us, w_sum_us, w_max_us, w_bytes;
+                static UINT32 w_frames, w_slow, w_max_bytes;
+                UINT64 d_us = sendDuration / 10;   /* 100 ns units */
+                w_frames++;
+                w_sum_us += d_us;
+                if (d_us > w_max_us) w_max_us = d_us;
+                if (d_us > 40000) w_slow++;
+                w_bytes += frame.size;
+                if (frame.size > w_max_bytes) w_max_bytes = frame.size;
+                if (w_start_us == 0) w_start_us = send_end_time_us;
+                if (send_end_time_us - w_start_us >= 2000000) {
+                    kvs_pc_client_t *cl = (kvs_pc_client_t *) g_global_media.client_data;
+                    ESP_LOGI(TAG, "tx send (2s): frames=%" PRIu32 " send avg=%" PRIu64 ".%" PRIu64 "ms max=%" PRIu64
+                                  "ms >40ms=%" PRIu32 " | size avg=%" PRIu64 "B max=%" PRIu32 "B | peers=%" PRIu32
+                                  " | lock waits=%" PRIu32 " max=%" PRIu32 "ms drops=%" PRIu32,
+                             w_frames, (w_sum_us / w_frames) / 1000, ((w_sum_us / w_frames) % 1000) / 100,
+                             w_max_us / 1000, w_slow, w_bytes / w_frames, w_max_bytes,
+                             cl != NULL ? cl->session_count : 0,
+                             s_dispatch_lock_waits, s_dispatch_lock_wait_max_ms, s_dispatch_lock_drops);
+                    s_dispatch_lock_waits = 0;
+                    s_dispatch_lock_wait_max_ms = 0;
+                    w_start_us = send_end_time_us;
+                    w_sum_us = w_max_us = w_bytes = 0;
+                    w_frames = w_slow = w_max_bytes = 0;
+                }
+            }
 
 #if KVS_MEDIA_ENABLE_ADAPTIVE_BITRATE
             /* Adaptive bitrate control based on send performance */
@@ -612,6 +744,7 @@ CleanupVideo:
     video_rate_ctrl_enable(s_vrate, false);
     /* Re-arm: the next session gets its own chance to prove TWCC works. */
     s_vrate_twcc_enabled = false;
+    atomic_store(&s_viewer_report_us, 0);
 
     /* Release a frame dequeued but not sent (e.g. terminated mid-loop). The rest
      * of the queue is drained by kvs_media_stop_global_transmission() once the
@@ -667,6 +800,7 @@ static PVOID kvs_global_audio_sender_thread(PVOID args)
 
     /* esp_timer_get_time() returns microseconds since boot. Not affected by time sync */
     startTime = esp_timer_get_time() * HUNDREDS_OF_NANOS_IN_A_MICROSECOND;
+    atomic_store(&s_audio_pts_origin_100ns, startTime);
     UINT64 audio_frame_index = 0;  /* Local frame counter for audio */
 
     while (!ATOMIC_LOAD_BOOL(&g_global_media.terminated)) {
@@ -698,6 +832,12 @@ static PVOID kvs_global_audio_sender_thread(PVOID args)
              * time follows capture time within a small bounded delta. */
             frame.presentationTs = (esp_timer_get_time() * HUNDREDS_OF_NANOS_IN_A_MICROSECOND) - startTime;
             frame.decodingTs = frame.presentationTs;
+            if (s_frame_sink) {
+                /* Recorder tap: same bytes WebRTC is about to send. */
+                s_frame_sink(frame.trackId == DEFAULT_VIDEO_TRACK_ID, frame.frameData, frame.size,
+                             (frame.flags & FRAME_FLAG_KEY_FRAME) != FRAME_FLAG_NONE,
+                             (uint64_t)esp_timer_get_time(), s_frame_sink_ctx);
+            }
 
             /* PTS divergence diagnostic: every 100 frames print audio_pts,
              * approx-counter-based-pts, and the delta — confirms wall-clock
@@ -800,6 +940,10 @@ static STATUS kvs_session_frame_callback(UINT64 callerData, PHashEntry pHashEntr
         diag_drop_reason_count[3]++;
         goto DiagLog;
     }
+    /* This viewer is watching a recording: its player task owns the tracks. */
+    if (session->playback_active) {
+        goto DiagLog;
+    }
 
     // Determine which transceiver to use based on frame track ID
     PRtcRtpTransceiver transceiver = NULL;
@@ -851,10 +995,16 @@ DiagLog:
      * video_player_adapter.c on the receive side). */
     {
         UINT64 now = GETTIME();
-        if (now - diag_last_log_time > 2 * HUNDREDS_OF_NANOS_IN_A_SECOND) {
+        /* The window closes on a VIDEO frame only. Both sender tasks run this
+         * callback, and when the audio task closed the window the video stats
+         * block below (which samples the viewer's receiver reports) was skipped;
+         * the sample then refreshed every 6-16 s instead of every 2, the
+         * bandwidth handler saw it as stale and held - once at the floor, the
+         * ceiling never climbed back (100 kbps / 12 fps for 20 min on
+         * a clean LAN). */
+        if (frame->trackId == DEFAULT_VIDEO_TRACK_ID && now - diag_last_log_time > 2 * HUNDREDS_OF_NANOS_IN_A_SECOND) {
             /* Compute per-track fps over this 2 s window. Reset window
              * counters after logging so each line is the latest interval. */
-#if CONFIG_KVS_WEBRTC_MEDIA_DIAG_LOG
             static UINT32 prev_ok_video = 0;
             static UINT32 prev_ok_audio = 0;
             UINT64 dt_ns = now - diag_last_log_time;
@@ -862,6 +1012,89 @@ DiagLog:
             UINT32 a_delta = ok_audio_count - prev_ok_audio;
             UINT32 v_fps = (UINT32)((UINT64)v_delta * HUNDREDS_OF_NANOS_IN_A_SECOND / dt_ns);
             UINT32 a_fps = (UINT32)((UINT64)a_delta * HUNDREDS_OF_NANOS_IN_A_SECOND / dt_ns);
+            (void)a_fps;   /* audio fps only appears in the DIAG build */
+
+            /* Always-on link health for the video track, per 2 s window: what the
+             * viewer asked to have resent (NACK) and what it reported losing
+             * (RTCP receiver reports). Reads as "the air link is dropping
+             * packets" when rtx/nack/lost climb while the encoder and the
+             * hosted link (H2S fail) stay clean. */
+            /* Video sender task only (frame_cb also runs on the audio task), and the
+             * RtcStats objects live on the heap: they are KB-sized unions and two of
+             * them on the stack overflowed the audio sender's stack. */
+            if (session != NULL && !session->terminated && session->peer_connection != NULL &&
+                session->video_transceiver != NULL && ATOMIC_LOAD_BOOL(&session->media_started) &&
+                frame->trackId == DEFAULT_VIDEO_TRACK_ID) {
+                static UINT64 prev_pkts = 0, prev_rtx = 0, prev_rr = 0;
+                static UINT32 prev_nack = 0, prev_pli = 0;
+                static const kvs_pc_session_t* prev_session = NULL;
+                static RtcStats* s_link_stats = NULL;   /* [0] outbound, [1] remote inbound */
+                BOOL new_session = (session != prev_session);
+                if (new_session) {
+                    /* A new peer connection counts from zero: restart the deltas. The
+                     * first window's deltas are taken against this session's own first
+                     * sample below, not against zero (the counters are already non-zero
+                     * by the time the first line prints, which produced wrapped values). */
+                    prev_pkts = prev_rtx = prev_rr = 0;
+                    prev_nack = prev_pli = 0;
+                    prev_session = session;
+                }
+                if (s_link_stats == NULL) {
+                    s_link_stats = heap_caps_calloc(2, SIZEOF(RtcStats), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                }
+                RtcStats* m = s_link_stats ? &s_link_stats[0] : NULL;
+                RtcStats* r = s_link_stats ? &s_link_stats[1] : NULL;
+                if (m != NULL) {
+                    MEMSET(m, 0, SIZEOF(*m));
+                    m->requestedTypeOfStats = RTC_STATS_TYPE_OUTBOUND_RTP;
+                }
+                if (m != NULL && rtcPeerConnectionGetMetrics(session->peer_connection, session->video_transceiver, m) == STATUS_SUCCESS) {
+                    const RtcOutboundRtpStreamStats* o = &m->rtcStatsObject.outboundRtpStreamStats;
+                    MEMSET(r, 0, SIZEOF(*r));
+                    r->requestedTypeOfStats = RTC_STATS_TYPE_REMOTE_INBOUND_RTP;
+                    BOOL have_r = rtcPeerConnectionGetMetrics(session->peer_connection, session->video_transceiver, r) == STATUS_SUCCESS;
+                    const RtcRemoteInboundRtpStreamStats* ri = &r->rtcStatsObject.remoteInboundRtpStreamStats;
+                    /* The pointer test above misses a new session allocated at the
+                     * address the previous one just freed (the usual case: close, then
+                     * reopen). Its counters start from zero, so they read lower than
+                     * the stored ones and the deltas wrapped to 2^64;
+                     * the NACK delta also feeds the TWCC ceiling's "link is quiet"
+                     * test. A counter going backwards means a new peer connection. */
+                    if (o->sent.packetsSent < prev_pkts || o->retransmittedPacketsSent < prev_rtx ||
+                        o->nackCount < prev_nack || o->pliCount < prev_pli ||
+                        (have_r && ri->reportsReceived < prev_rr)) {
+                        new_session = TRUE;
+                    }
+                    if (new_session) {
+                        prev_pkts = o->sent.packetsSent;
+                        prev_rtx = o->retransmittedPacketsSent;
+                        prev_nack = o->nackCount;
+                        prev_pli = o->pliCount;
+                        prev_rr = have_r ? ri->reportsReceived : 0;
+                    }
+                    ESP_LOGI(TAG, "tx video (2s): fps=%" PRIu32 " pkts=%" PRIu64 " rtx=%" PRIu64 " nack=%" PRIu32
+                                  " pli=%" PRIu32 " huge=%" PRIu32 " | viewer RR: %" PRIu64 " reports, loss=%.1f%% rtt=%" PRIu64 "ms",
+                             v_fps,
+                             o->sent.packetsSent - prev_pkts, o->retransmittedPacketsSent - prev_rtx,
+                             o->nackCount - prev_nack, o->pliCount - prev_pli, o->hugeFramesSent,
+                             have_r ? ri->reportsReceived - prev_rr : 0,
+                             have_r ? ri->fractionLost * 100.0 : -1.0,
+                             have_r ? ri->roundTripTime : 0);
+                    if (have_r && ri->reportsReceived > 0) {
+                        atomic_store(&s_viewer_loss_tenths, (uint32_t)(ri->fractionLost * 1000.0));
+                        atomic_store(&s_viewer_report_seq, ri->reportsReceived);
+                        atomic_store(&s_viewer_nack_2s, o->nackCount - prev_nack);
+                        atomic_store(&s_viewer_rtt_ms, (uint32_t)ri->roundTripTime);
+                        atomic_store(&s_viewer_report_us, esp_timer_get_time());
+                    }
+                    prev_pkts = o->sent.packetsSent;
+                    prev_rtx = o->retransmittedPacketsSent;
+                    prev_nack = o->nackCount;
+                    prev_pli = o->pliCount;
+                    if (have_r) prev_rr = ri->reportsReceived;
+                }
+            }
+#if CONFIG_KVS_WEBRTC_MEDIA_DIAG_LOG
             ESP_LOGI(TAG, "DIAG frame_cb: send_v_fps=%" PRIu32 " send_a_fps=%" PRIu32 " | null_entry=%" PRIu32 " terminated=%" PRIu32 " no_pc=%" PRIu32 " not_connected=%" PRIu32 " no_xcvr=%" PRIu32 " srtp_notready=%" PRIu32 " ok=%" PRIu32 " fail=%" PRIu32 " empty_frame=%" PRIu32 " | last_kvs_state=%d media_started=%d session=%p",
                      v_fps, a_fps,
                      diag_drop_reason_count[0], diag_drop_reason_count[1], diag_drop_reason_count[2],
@@ -870,9 +1103,9 @@ DiagLog:
                      session ? (int)session->last_kvs_state : -1,
                      session ? (int)ATOMIC_LOAD_BOOL(&session->media_started) : -1,
                      session);
+#endif
             prev_ok_video = ok_video_count;
             prev_ok_audio = ok_audio_count;
-#endif
             diag_last_log_time = now;
         }
     }
@@ -918,9 +1151,47 @@ static STATUS kvs_iterate_sessions_send_frame(Frame* frame, BOOL is_video)
         goto CleanUp;
     }
 
-    if (!MUTEX_TRYLOCK(client->statsLock)) {
+    /* statsLock is shared with the other sender task (one frame write at a time), the
+     * metrics timer and session setup/teardown. A busy lock used to SKIP the frame
+     * silently. The video write holds the lock 7-30 ms per frame and the audio write
+     * ~1 ms every 20 ms, so 20% of the video frames never left the camera (measured:
+     * sender loop 50 frames per 2 s, the peer received 40) and every skipped P-frame
+     * left the viewer decoding against a missing reference until the next IDR - the
+     * smearing on motion. Wait up to one frame interval instead. A frame that still
+     * cannot get the lock is dropped the clean way, with a resync on the next key
+     * frame, so a stall can never corrupt the picture. No holder of this lock waits
+     * on the sender tasks, so a bounded wait cannot deadlock. */
+    BOOL dispatchLocked = FALSE;
+    UINT32 waitedMs = 0;
+    for (;;) {
+        if (MUTEX_TRYLOCK(client->statsLock)) {
+            dispatchLocked = TRUE;
+            break;
+        }
+        if (waitedMs >= DISPATCH_LOCK_WAIT_MS) {
+            break;
+        }
+        THREAD_SLEEP(HUNDREDS_OF_NANOS_IN_A_MILLISECOND);
+        waitedMs++;
+    }
+    if (is_video) {
+        s_video_lock_wait_ms = waitedMs;
+    }
+    if (waitedMs > 0) {
+        s_dispatch_lock_waits++;
+        if (waitedMs > s_dispatch_lock_wait_max_ms) {
+            s_dispatch_lock_wait_max_ms = waitedMs;
+        }
+    }
+    if (!dispatchLocked) {
         diag_dispatch_drop[2]++;
-        ESP_LOGD(TAG, "Sender: statsLock busy, skipping frame dispatch to avoid deadlock");
+        s_dispatch_lock_drops++;
+        if (is_video) {
+            ATOMIC_STORE_BOOL(&g_sender_wait_for_idr, TRUE);
+            video_capture_request_keyframe();
+        }
+        ESP_LOGW(TAG, "Sender: statsLock busy for %" PRIu32 " ms, %s frame dropped (total %" PRIu32 ")",
+                 waitedMs, is_video ? "video" : "audio", s_dispatch_lock_drops);
         retStatus = STATUS_SUCCESS;
         goto CleanUp;
     }
@@ -1079,6 +1350,11 @@ STATUS kvs_media_start_global_transmission(void* client_data, kvs_media_config_t
         /* Explicit prio 5 (pthread default) so the relationship with kvsGlobalAudio is
          * obvious: audio is one slot above so its frames reach the wire first when both
          * are runnable. Keep below connListener (6) and i2s_read (9). */
+        /* Core 1, away from the audio encoder, the hosted link and lwIP on core 0: with
+         * the 2 Mbps ceiling this thread is ~25% of a core and core 0 was saturated
+         * (task watchdog every 15 s) while core 1 ran the detector and idled
+         * half the time. The detector (prio 3) yields to it. */
+        THREAD_SET_CORE_FOR_NAME("kvsGlobalVideo", 1);
         CHK_STATUS(THREAD_CREATE_EX_PRI(&g_global_media.video_sender_tid, "kvsGlobalVideo", 6 * 1024, TRUE,
                                         kvs_global_video_sender_thread, 5, NULL));
         ESP_LOGI(TAG, "Global video sender thread started");
@@ -1106,7 +1382,13 @@ STATUS kvs_media_start_global_transmission(void* client_data, kvs_media_config_t
             .codec_specific = NULL
         };
 
-        esp_err_t init_ret = audio_capture->init(&audio_config, &g_global_media.audio_handle);
+        /* The microphone and Opus encoder stay initialised across sessions
+         * (stop_global_transmission only stops them): their init took ~105 ms
+         * on the path between an offer and its answer. */
+        esp_err_t init_ret = ESP_OK;
+        if (g_global_media.audio_handle == NULL) {
+            init_ret = audio_capture->init(&audio_config, &g_global_media.audio_handle);
+        }
         if (init_ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to initialize audio capture hardware: 0x%x (non-fatal, continuing without audio)", init_ret);
             g_global_media.audio_handle = NULL;
@@ -1223,14 +1505,12 @@ STATUS kvs_media_stop_global_transmission(void* client_data)
         ESP_LOGI(TAG, "Camera hardware deinitialized successfully");
     }
 
-    // Deinitialize audio capture hardware after threads are stopped
+    // Stop audio capture after threads are stopped; it stays initialised for
+    // the next session (see kvs_media_start_global_transmission).
     if (g_global_media.config.audio_capture != NULL && g_global_media.audio_handle != NULL) {
         media_stream_audio_capture_t *audio_capture = (media_stream_audio_capture_t*)g_global_media.config.audio_capture;
-        ESP_LOGI(TAG, "Deinitializing audio capture hardware (no active sessions)");
         audio_capture->stop(g_global_media.audio_handle);
-        audio_capture->deinit(g_global_media.audio_handle);
-        g_global_media.audio_handle = NULL;
-        ESP_LOGI(TAG, "Audio capture hardware deinitialized successfully");
+        ESP_LOGI(TAG, "Audio capture stopped (kept initialised for the next session)");
     }
 
     g_global_media.global_media_started = FALSE;
@@ -1592,6 +1872,34 @@ video_rate_ctrl_handle_t kvs_media_get_video_rate_ctrl(void)
     return s_vrate;
 }
 
+void kvs_media_arm_keyframe_for_viewer(void)
+{
+    /* The frames encoded while DTLS was still handshaking never reached the
+     * viewer, so the first frame it can decode must be a fresh IDR; otherwise
+     * it shows nothing until its PLI round trip or the next periodic keyframe
+     * (measured: ~0.5 s on the LAN). */
+    ATOMIC_STORE_BOOL(&g_sender_wait_for_idr, TRUE);
+    video_capture_request_keyframe();
+}
+
+uint32_t kvs_media_get_viewer_rtt_ms(void)
+{
+    return atomic_load(&s_viewer_rtt_ms);
+}
+
+bool kvs_media_get_viewer_loss(uint32_t *loss_tenths_pct, uint32_t *nack_2s, uint32_t *age_ms, uint64_t *report_seq)
+{
+    int64_t at = atomic_load(&s_viewer_report_us);
+    if (at == 0) {
+        return false;
+    }
+    if (loss_tenths_pct) *loss_tenths_pct = atomic_load(&s_viewer_loss_tenths);
+    if (report_seq) *report_seq = atomic_load(&s_viewer_report_seq);
+    if (nack_2s) *nack_2s = atomic_load(&s_viewer_nack_2s);
+    if (age_ms) *age_ms = (uint32_t)((esp_timer_get_time() - at) / 1000);
+    return true;
+}
+
 void kvs_media_report_network_estimate_bps(uint32_t bps)
 {
     if (s_vrate == NULL || bps == 0) {
@@ -1611,4 +1919,193 @@ void kvs_media_report_network_estimate_bps(uint32_t bps)
         ESP_LOGI(TAG, "TWCC feedback is arriving (%" PRIu32 " bps); WebRTC rate control is "
                       "now adapting", bps);
     }
+}
+
+/* ---- Per-session playback (kvs_media_ext.h) ------------------------------- */
+
+/* Look a connected session up by peer id. Caller holds statsLock while it
+ * uses the returned pointer. */
+static kvs_pc_session_t *find_session_locked(kvs_pc_client_t *client, const char *peer_id)
+{
+    if (client == NULL || client->activeSessions == NULL || peer_id == NULL) {
+        return NULL;
+    }
+    UINT32 hash = COMPUTE_CRC32((PBYTE)peer_id, (UINT32)STRLEN(peer_id));
+    UINT64 value = 0;
+    if (STATUS_FAILED(hashTableGet(client->activeSessions, (UINT64)hash, &value))) {
+        return NULL;
+    }
+    kvs_pc_session_t *session = (kvs_pc_session_t *)HANDLE_TO_POINTER(value);
+    if (session == NULL || session->terminated || session->peer_connection == NULL) {
+        return NULL;
+    }
+    return session;
+}
+
+/* Playback buffer the viewer is asked to keep (playout-delay extension). Every
+ * ms of it is a ms before a pause, seek or back-to-live shows on the phone (the
+ * receiver cannot flush it), so only a relayed path gets the larger, settable
+ * buffer. A direct (srflx/prflx) path is what a phone on the camera's own Wi-Fi
+ * often lands on, and at 1 s it made pause visibly lag. */
+#define KVS_PLAYBACK_BUFFER_DEFAULT_MS 2000
+#define KVS_PLAYBACK_BUFFER_LAN_MS     300
+#define KVS_PLAYBACK_BUFFER_DIRECT_MS  300
+#define KVS_PLAYBACK_MAX_DELAY_MS      10000   /* libwebrtc's own ceiling */
+/* Packets per ms while a recording plays: a 40-packet keyframe goes out over
+ * ~20 ms instead of one burst. Only the player task pays the sleeps. */
+#define KVS_PLAYBACK_PACING_PKTS_PER_MS 2
+static uint32_t s_playback_buffer_ms = KVS_PLAYBACK_BUFFER_DEFAULT_MS;
+
+void kvs_media_set_playback_buffer_ms(uint32_t ms)
+{
+    s_playback_buffer_ms = (ms > KVS_PLAYBACK_MAX_DELAY_MS) ? KVS_PLAYBACK_MAX_DELAY_MS : ms;
+}
+
+uint16_t kvs_media_live_max_delay_ms(uint8_t ice_path)
+{
+    return (ice_path == KVS_ICE_PATH_HOST) ? KVS_LIVE_MAX_DELAY_LAN_MS : KVS_LIVE_MAX_DELAY_WAN_MS;
+}
+
+static uint32_t playback_buffer_for_path(uint8_t ice_path)
+{
+    switch (ice_path) {
+    case KVS_ICE_PATH_HOST:   return KVS_PLAYBACK_BUFFER_LAN_MS;
+    case KVS_ICE_PATH_DIRECT: return KVS_PLAYBACK_BUFFER_DIRECT_MS < s_playback_buffer_ms
+                                     ? KVS_PLAYBACK_BUFFER_DIRECT_MS : s_playback_buffer_ms;
+    default:                  return s_playback_buffer_ms;
+    }
+}
+
+uint32_t kvs_media_session_playback_buffer_ms(const char *peer_id)
+{
+    kvs_pc_client_t *client = (kvs_pc_client_t *)g_global_media.client_data;
+    if (client == NULL || !IS_VALID_MUTEX_VALUE(client->statsLock)) {
+        return 0;
+    }
+    MUTEX_LOCK(client->statsLock);
+    kvs_pc_session_t *session = find_session_locked(client, peer_id);
+    uint32_t ms = session ? playback_buffer_for_path(session->ice_path) : 0;
+    MUTEX_UNLOCK(client->statsLock);
+    return ms;
+}
+
+esp_err_t kvs_media_session_set_playback(const char *peer_id, bool active)
+{
+    kvs_pc_client_t *client = (kvs_pc_client_t *)g_global_media.client_data;
+    if (client == NULL || !IS_VALID_MUTEX_VALUE(client->statsLock)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    MUTEX_LOCK(client->statsLock);
+    kvs_pc_session_t *session = find_session_locked(client, peer_id);
+    PRtcRtpTransceiver video = NULL;
+    uint8_t ice_path = KVS_ICE_PATH_UNKNOWN;
+    uint16_t live_max = 0;
+    if (session != NULL) {
+        session->playback_active = active;
+        video = session->video_transceiver;
+        ice_path = session->ice_path;
+        live_max = session->live_max_delay_ms;   /* may have risen with the RTT */
+    }
+    if (live_max == 0) {
+        live_max = kvs_media_live_max_delay_ms(ice_path);
+    }
+    /* Recorded media is not live: let the viewer buffer it, and pace the
+     * packets of large frames. Live gets its low-latency defaults back
+     * (min 0 is what the receiver uses when nothing is stamped). Applied under
+     * statsLock, like the RTT-driven ceiling in kvs_webrtc.c: applied after the
+     * unlock, a ceiling raised in between would be overwritten by the old one. */
+    uint32_t buffer_ms = active ? playback_buffer_for_path(ice_path) : 0;
+    if (video != NULL) {
+        transceiverSetPlayoutDelay(video, (UINT16)buffer_ms,
+                                   active ? KVS_PLAYBACK_MAX_DELAY_MS : live_max);
+        transceiverSetPacketPacing(video, active ? KVS_PLAYBACK_PACING_PKTS_PER_MS : 0);
+    }
+    MUTEX_UNLOCK(client->statsLock);
+    if (session == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (video != NULL) {
+        ESP_LOGI(TAG, "peer %s %s: playout delay %" PRIu32 " ms (path %u)", peer_id,
+                 active ? "playback" : "live", buffer_ms, ice_path);
+    }
+    if (!active) {
+        /* Back to live: the next live frame this viewer sees must be an IDR. */
+        video_capture_request_keyframe();
+    }
+    return ESP_OK;
+}
+
+esp_err_t kvs_media_session_write_frame(const char *peer_id, bool is_video, const uint8_t *data,
+                                        uint32_t len, bool keyframe, uint64_t pts_100ns)
+{
+    if (data == NULL || len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    kvs_pc_client_t *client = (kvs_pc_client_t *)g_global_media.client_data;
+    if (client == NULL || !IS_VALID_MUTEX_VALUE(client->statsLock)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    Frame frame = { 0 };
+    frame.version = FRAME_CURRENT_VERSION;
+    frame.trackId = is_video ? DEFAULT_VIDEO_TRACK_ID : DEFAULT_AUDIO_TRACK_ID;
+    frame.flags = (is_video && keyframe) ? FRAME_FLAG_KEY_FRAME : FRAME_FLAG_NONE;
+    frame.frameData = (PBYTE)data;
+    frame.size = len;
+    /* pts_100ns is on the esp_timer clock (kvs_media_now_100ns()); put it on this
+     * track's live timeline so the RTP timestamps stay continuous across the switch. */
+    uint64_t origin = atomic_load(is_video ? &s_video_pts_origin_100ns : &s_audio_pts_origin_100ns);
+    frame.presentationTs = (pts_100ns > origin) ? pts_100ns - origin : 0;
+    frame.decodingTs = frame.presentationTs;
+
+    esp_err_t ret = ESP_OK;
+    MUTEX_LOCK(client->statsLock);
+    kvs_pc_session_t *session = find_session_locked(client, peer_id);
+    if (session == NULL || !ATOMIC_LOAD_BOOL(&session->media_started)) {
+        ret = ESP_ERR_NOT_FOUND;
+    } else {
+        PRtcRtpTransceiver xcvr = is_video ? session->video_transceiver : session->audio_transceiver;
+        if (xcvr == NULL) {
+            ret = ESP_ERR_NOT_SUPPORTED;
+        } else if (STATUS_FAILED(writeFrame(xcvr, &frame))) {
+            ret = ESP_FAIL;
+        }
+    }
+    MUTEX_UNLOCK(client->statsLock);
+    return ret;
+}
+
+typedef struct {
+    char *out;
+    size_t out_size;
+} any_peer_ctx_t;
+
+static STATUS any_session_cb(UINT64 callerData, PHashEntry pHashEntry)
+{
+    any_peer_ctx_t *ctx = (any_peer_ctx_t *)HANDLE_TO_POINTER(callerData);
+    if (pHashEntry == NULL || ctx == NULL || ctx->out[0] != '\0') {
+        return STATUS_SUCCESS;
+    }
+    kvs_pc_session_t *session = (kvs_pc_session_t *)HANDLE_TO_POINTER(pHashEntry->value);
+    if (session != NULL && !session->terminated && ATOMIC_LOAD_BOOL(&session->media_started)) {
+        STRNCPY(ctx->out, session->peer_id, ctx->out_size - 1);
+        ctx->out[ctx->out_size - 1] = '\0';
+    }
+    return STATUS_SUCCESS;
+}
+
+esp_err_t kvs_media_get_any_session_peer(char *out, size_t out_size)
+{
+    if (out == NULL || out_size < 2) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    out[0] = '\0';
+    kvs_pc_client_t *client = (kvs_pc_client_t *)g_global_media.client_data;
+    if (client == NULL || client->activeSessions == NULL || !IS_VALID_MUTEX_VALUE(client->statsLock)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    any_peer_ctx_t ctx = { .out = out, .out_size = out_size };
+    MUTEX_LOCK(client->statsLock);
+    hashTableIterateEntries(client->activeSessions, POINTER_TO_HANDLE(&ctx), any_session_cb);
+    MUTEX_UNLOCK(client->statsLock);
+    return out[0] ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
