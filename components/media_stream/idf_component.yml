@@ -22,6 +22,16 @@ dependencies:
     rules:
       - if: "target not in [esp32, linux]"
 
+  # The build actually uses components/esp_h264 (a local copy of esp_h264 1.4.1,
+  # see its README-LOCAL.md): esp_video ~2.0 pins esp_h264 to exactly 1.0.4, whose
+  # HW rate control mis-clamps the QP correction (CLIP3 argument order) to a
+  # constant -5, so every keyframe is coded five QP steps below the P-frame
+  # average, floored at qp_min: 48 KB keyframes at 720p / 1 Mbps in daylight
+  # (~350 ms on the uplink), which is what sized the viewer's jitter buffer.
+  # This registry entry only keeps the dependency solver happy for esp_video. The
+  # override_path to components/esp_h264 has to live in the PROJECT manifest
+  # (main/idf_component.yml): placed here it registers a second esp_h264 next to
+  # the one esp_video pulls in, and CMake refuses the duplicate requirement.
   espressif/esp_h264:
     public: true
     version: "*"

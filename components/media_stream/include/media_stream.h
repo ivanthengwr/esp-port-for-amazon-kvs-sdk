@@ -500,13 +500,14 @@ media_stream_audio_player_t* media_stream_get_audio_player_if(void);
 media_stream_video_player_t* media_stream_get_video_player_if(void);
 
 /**
- * @brief Set microphone mute state (push-to-talk support)
+ * @brief Set microphone mute state
  *
- * When muted, the encoder sends silence frames to keep the RTP stream
- * alive while preventing mic audio from being transmitted. Useful for
- * push-to-talk mode to avoid echo when AEC is not available.
+ * When muted, captured audio is dropped before the Opus encoder: no audio
+ * frames are produced (viewers see a DTX-style pause, recordings get no
+ * audio for that span) and the encoder's CPU time is freed. Unmuted by
+ * default. Safe to call from any task, before or after the encoder starts.
  *
- * @param mute true to mute (default), false to unmute
+ * @param mute true to mute, false to unmute
  */
 void opus_frame_grabber_set_mute(bool mute);
 
@@ -516,6 +517,45 @@ void opus_frame_grabber_set_mute(bool mute);
  * @return true if muted, false if unmuted
  */
 bool opus_frame_grabber_is_muted(void);
+
+/**
+ * @brief Switch the microphone's echo gate
+ *
+ * On a board with a speaker and no echo canceller, the peer's voice played on
+ * the speaker is picked up again by the microphone. With the gate on (the
+ * default) the microphone is turned down by 30 dB while the peer's voice is on
+ * the speaker and for a moment after, so the peer does not hear themselves
+ * back; the rest of the time the microphone is untouched. Off sends the
+ * microphone as captured. Safe to call from any task.
+ *
+ * @param enable true to gate, false to send the microphone as captured
+ */
+void opus_frame_grabber_set_echo_gate(bool enable);
+
+/**
+ * @brief Get the echo gate setting
+ *
+ * @return true if the gate is on
+ */
+bool opus_frame_grabber_get_echo_gate(void);
+
+/**
+ * @brief Set the microphone's digital gain
+ *
+ * Applied to the captured audio before it is encoded (and so to recordings),
+ * with a soft limit near full scale. 12 dB by default; 0 sends the microphone
+ * as captured. Safe to call from any task.
+ *
+ * @param db Gain in dB, 0..24 in 3 dB steps (other values are rounded down)
+ */
+void opus_frame_grabber_set_mic_gain_db(int db);
+
+/**
+ * @brief Get the microphone's digital gain
+ *
+ * @return Gain in dB
+ */
+int opus_frame_grabber_get_mic_gain_db(void);
 
 #ifdef __cplusplus
 }

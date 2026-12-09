@@ -17,13 +17,125 @@
 #include "esp_opus_enc.h"
 
 #include "OpusFrameGrabber.h"
+#include "OpusAudioPlayer.h"
 
 /* Declared outside the per-target #if blocks below so unconditional helpers
  * (opus_frame_grabber_set_mute / _is_muted at the bottom of this file) can
  * link on any target. ESP32 (xtensa, no audio codec) builds get the stubs
  * without missing-identifier errors. */
 static const char *TAG = "OpusFrameGrabber";
-static volatile bool s_mic_muted = false;  /* TEMP: was true (push-to-talk via GPIO3) — unmuted by default so device-side audio TX flows without button press. Restore to true for production push-to-talk. */
+static volatile bool s_mic_muted = false;  /* see opus_frame_grabber_set_mute() */
+
+/* ---- Echo gate --------------------------------------------------------------
+ *
+ * The speaker sits a few centimetres from the microphone and nothing cancels
+ * it, so whatever the viewer says into the phone comes back to them through
+ * this microphone a few hundred milliseconds later; with the phone near the
+ * camera the loop closes and howls. While the viewer's voice is on the speaker
+ * (opus_player_far_end_active(): voice frames only, plus the room's tail) the
+ * microphone is turned down by ECHO_GATE_ATTEN_SHIFT, and comes back as soon as
+ * they stop. Talk is half duplex for that moment: the viewer's own voice wins
+ * over the camera's side, as on an intercom. The gain moves over a few
+ * milliseconds down and ECHO_GATE_RELEASE_MS up, so the switch does not click.
+ */
+#define ECHO_GATE_ATTEN_SHIFT   5        /* 1/32 = -30 dB while the peer's voice plays */
+#define ECHO_GATE_ATTACK_MS     4
+#define ECHO_GATE_RELEASE_MS    60
+#define ECHO_GATE_UNITY         32768    /* Q15 */
+
+static volatile bool s_echo_gate_enabled = true;
+static int32_t s_echo_gate_gain = ECHO_GATE_UNITY;
+
+/* ---- Microphone gain ---------------------------------------------------------
+ *
+ * The PDM microphone comes out of the I2S filter low: measured on the P4X-EYE
+ * a quiet office averages 20 of 32768 and speech across a desk
+ * peaks near 2500, about -22 dBFS, so a viewer has the phone at full volume to
+ * follow a conversation. MIC_GAIN_DEFAULT_DB brings desk speech to about
+ * -10 dBFS. Above MIC_LIMIT_KNEE the excess is taken 4:1, so a loud sound close
+ * to the microphone rounds off before it clips.
+ */
+#define MIC_GAIN_DEFAULT_DB     12
+#define MIC_GAIN_MAX_DB         24
+#define MIC_LIMIT_KNEE          24000
+
+static volatile int s_mic_gain_db = MIC_GAIN_DEFAULT_DB;
+
+__attribute__((unused)) static void mic_gain_apply(int16_t *pcm, int samples)
+{
+    const int db = s_mic_gain_db;
+    if (db <= 0) {
+        return;
+    }
+    /* 6 dB steps as shifts, the odd 3 dB as x1.4142 in Q12. */
+    const int shift = db / 6;
+    const int32_t frac = (db % 6) >= 3 ? 5793 : 4096;
+    for (int i = 0; i < samples; i++) {
+        int32_t v = (((int32_t)pcm[i] << shift) * frac) >> 12;
+        int32_t a = v < 0 ? -v : v;
+        if (a > MIC_LIMIT_KNEE) {
+            a = MIC_LIMIT_KNEE + ((a - MIC_LIMIT_KNEE) >> 2);
+            if (a > 32767) {
+                a = 32767;
+            }
+            v = v < 0 ? -a : a;
+        }
+        pcm[i] = (int16_t)v;
+    }
+}
+
+/* 5 s microphone statistics: the level as captured, and as sent (after the gate). */
+static uint64_t s_mic_abs_sum, s_mic_sent_abs_sum;
+static uint32_t s_mic_samples, s_mic_peak, s_mic_clipped, s_mic_frames, s_mic_gated_frames;
+
+/* (unused on a target with no capture path: this file is built for all of them) */
+__attribute__((unused)) static void mic_measure(const int16_t *pcm, int samples)
+{
+    uint32_t sum = 0, peak = s_mic_peak, clipped = 0;
+    for (int i = 0; i < samples; i++) {
+        uint32_t a = (uint32_t)(pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i]);
+        sum += a;
+        if (a > peak) {
+            peak = a;
+        }
+        if (a >= 32700) {
+            clipped++;
+        }
+    }
+    s_mic_abs_sum += sum;
+    s_mic_samples += (uint32_t)samples;
+    s_mic_peak = peak;
+    s_mic_clipped += clipped;
+    s_mic_frames++;
+}
+
+__attribute__((unused)) static void echo_gate_apply(int16_t *pcm, int samples, int sample_rate)
+{
+    const bool close = s_echo_gate_enabled && opus_player_far_end_active();
+    const int32_t target = close ? (ECHO_GATE_UNITY >> ECHO_GATE_ATTEN_SHIFT) : ECHO_GATE_UNITY;
+    if (close) {
+        s_mic_gated_frames++;
+    }
+    if (s_echo_gate_gain == target && target == ECHO_GATE_UNITY) {
+        for (int i = 0; i < samples; i++) {
+            s_mic_sent_abs_sum += (uint32_t)(pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i]);
+        }
+        return;   /* open and settled: the samples pass untouched */
+    }
+    const int32_t down = ECHO_GATE_UNITY / (sample_rate / 1000 * ECHO_GATE_ATTACK_MS);
+    const int32_t up = ECHO_GATE_UNITY / (sample_rate / 1000 * ECHO_GATE_RELEASE_MS);
+    int32_t gain = s_echo_gate_gain;
+    for (int i = 0; i < samples; i++) {
+        if (gain > target) {
+            gain = gain - down > target ? gain - down : target;
+        } else if (gain < target) {
+            gain = gain + up < target ? gain + up : target;
+        }
+        pcm[i] = (int16_t)(((int32_t)pcm[i] * gain) >> 15);
+        s_mic_sent_abs_sum += (uint32_t)(pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i]);
+    }
+    s_echo_gate_gain = gain;
+}
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -270,11 +382,20 @@ static void audio_encoder_task(void *arg)
 #endif
 #endif
 
-        /* Push-to-talk: when muted, zero the captured audio to send silence.
-         * Keeps the RTP stream alive while preventing echo feedback. */
+        /* Muted: the PCM was drained (so the mic ring never backs up) and is
+         * dropped here, before the encoder. Encoding silence cost the same
+         * 30-45% of core 0 as speech; sending nothing is how a
+         * DTX stream looks to the viewer, and frees that time for the video
+         * pipeline and the LCD. */
         if (s_mic_muted) {
-            memset(s_enc_data.inbuf, 0, s_enc_data.insize);
+            continue;
         }
+
+#if !READ_SAMPLE_SIZE_30
+        mic_measure((const int16_t *)s_enc_data.inbuf, s_enc_data.insize / (int)sizeof(int16_t));
+        mic_gain_apply((int16_t *)s_enc_data.inbuf, s_enc_data.insize / (int)sizeof(int16_t));
+        echo_gate_apply((int16_t *)s_enc_data.inbuf, s_enc_data.insize / (int)sizeof(int16_t), SAMPLE_RATE);
+#endif
 
 #define OPUS_ENCODE_WAIT_MS CONFIG_AUDIO_QUEUE_WAIT_MS
 
@@ -317,6 +438,18 @@ static void audio_encoder_task(void *arg)
                          (unsigned long long)enc_max_us,
                          (unsigned long)budget_pct,
                          (unsigned long)cpu_pct);
+                /* Level as captured (mean and peak |sample| of 32768, samples at full
+                 * scale), the mean that was sent after the gain and the echo gate, and how
+                 * much of the time the gate held the microphone down. */
+                ESP_LOGI(TAG, "Mic level: avg=%lu peak=%lu clipped=%lu | gain %d dB, sent avg=%lu | echo gate %s, closed %lu%% of %lu frames",
+                         (unsigned long)(s_mic_samples ? s_mic_abs_sum / s_mic_samples : 0),
+                         (unsigned long)s_mic_peak, (unsigned long)s_mic_clipped, (int)s_mic_gain_db,
+                         (unsigned long)(s_mic_samples ? s_mic_sent_abs_sum / s_mic_samples : 0),
+                         s_echo_gate_enabled ? "on" : "off",
+                         (unsigned long)(s_mic_frames ? s_mic_gated_frames * 100 / s_mic_frames : 0),
+                         (unsigned long)s_mic_frames);
+                s_mic_abs_sum = s_mic_sent_abs_sum = 0;
+                s_mic_samples = s_mic_peak = s_mic_clipped = s_mic_frames = s_mic_gated_frames = 0;
                 enc_count = 0;
                 enc_total_us = 0;
                 enc_max_us = 0;
@@ -380,7 +513,20 @@ void *opus_encoder_init_internal(audio_capture_config_t *config)
     enc_config.sample_rate = config->format.sample_rate;
     enc_config.channel = config->format.channels;
     enc_config.bitrate = config->bitrate;
-    enc_config.enable_dtx = true;
+    /* Audio smoothness tuning (was: enable_dtx=true, FEC off, 16 kbps):
+     * - DTX off: DTX suppresses packets during silence, which the viewer
+     *   renders as choppy cut-in/cut-out ("flaky") audio when speech resumes.
+     *   Keep a continuous stream — audio bitrate is tiny next to video.
+     * - FEC on: in-band forward error correction lets the decoder reconstruct
+     *   a lost packet from the next one. Also matches the Opus fmtp already
+     *   advertised in the SDP answer (useinbandfec=1), which was otherwise a
+     *   claim the encoder didn't honour.
+     * - >=24 kbps: gives FEC headroom and clearer speech. */
+    enc_config.enable_dtx = false;
+    enc_config.enable_fec = true;
+    if (enc_config.bitrate < 24000) {
+        enc_config.bitrate = 24000;
+    }
     ret = esp_opus_enc_open(&enc_config, sizeof(esp_opus_enc_config_t), &s_enc_data.encoder_handle);
     if (ret != ESP_AUDIO_ERR_OK) {
         ESP_LOGE(TAG, "Failed to initialize Opus encoder");
@@ -491,11 +637,14 @@ void *opus_encoder_init_internal(audio_capture_config_t *config)
             goto cleanup;
         }
         /* Pin audio I/O to core 0 so it shares a cache neighborhood with
-         * audio_encoder and opus_player (also core 0). Video path is on core 1. */
-        s_enc_data.i2s_read_task_handle = xTaskCreateStatic(
+         * audio_encoder and opus_player (also core 0). Video path and the
+         * inference sink are on core 1. Left unpinned, the scheduler parked the
+         * encoder on whichever core it first ran on; next to a model on core 1
+         * the two filled that core and the idle watchdog fired. */
+        s_enc_data.i2s_read_task_handle = xTaskCreateStaticPinnedToCore(
             i2s_read_task, "i2s_read", I2S_READ_TASK_STACK_SIZE,
             NULL, I2S_READ_TASK_PRIO,
-            s_enc_data.i2s_read_task_stack, s_enc_data.i2s_read_task_buffer);
+            s_enc_data.i2s_read_task_stack, s_enc_data.i2s_read_task_buffer, 0);
     }
 #elif CONFIG_IDF_TARGET_ESP32P4
     ESP_LOGW(TAG, "The board's BSP has no microphone; audio capture sends nothing");
@@ -515,8 +664,8 @@ void *opus_encoder_init_internal(audio_capture_config_t *config)
     s_enc_data.running = false;  // Start in stopped state
 
     s_enc_data.encoder_task_handle =
-    xTaskCreateStatic(audio_encoder_task, "audio_encoder", ENC_TASK_STACK_SIZE,
-        s_enc_data.encoder_handle, ENC_TASK_PRIO, s_enc_data.task_stack, s_enc_data.task_buffer);
+    xTaskCreateStaticPinnedToCore(audio_encoder_task, "audio_encoder", ENC_TASK_STACK_SIZE,
+        s_enc_data.encoder_handle, ENC_TASK_PRIO, s_enc_data.task_stack, s_enc_data.task_buffer, 0);
 
     s_enc_data.encoder_initialized = true;
 
@@ -686,6 +835,9 @@ esp_err_t opus_encoder_deinit_internal(void)
 
 void opus_frame_grabber_set_mute(bool mute)
 {
+    if (s_mic_muted == mute) {
+        return;
+    }
     s_mic_muted = mute;
     ESP_LOGI(TAG, "Microphone %s", mute ? "muted" : "unmuted");
 }
@@ -693,4 +845,38 @@ void opus_frame_grabber_set_mute(bool mute)
 bool opus_frame_grabber_is_muted(void)
 {
     return s_mic_muted;
+}
+
+void opus_frame_grabber_set_echo_gate(bool enable)
+{
+    if (s_echo_gate_enabled == enable) {
+        return;
+    }
+    s_echo_gate_enabled = enable;
+    ESP_LOGI(TAG, "Microphone echo gate %s", enable ? "on" : "off");
+}
+
+bool opus_frame_grabber_get_echo_gate(void)
+{
+    return s_echo_gate_enabled;
+}
+
+void opus_frame_grabber_set_mic_gain_db(int db)
+{
+    if (db < 0) {
+        db = 0;
+    }
+    if (db > MIC_GAIN_MAX_DB) {
+        db = MIC_GAIN_MAX_DB;
+    }
+    db -= db % 3;
+    if (s_mic_gain_db != db) {
+        s_mic_gain_db = db;
+        ESP_LOGI(TAG, "Microphone gain %d dB", db);
+    }
+}
+
+int opus_frame_grabber_get_mic_gain_db(void)
+{
+    return s_mic_gain_db;
 }

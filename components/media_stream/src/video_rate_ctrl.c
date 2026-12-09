@@ -99,7 +99,25 @@ static const vrate_rung_t LADDER[] = {
  * The gap is the hysteresis band. */
 #define CONGEST_NUM          13
 #define CONGEST_DEN          10
-#define HEALTHY_NUM          6
+/* Minimum spacing between step-DOWNs on the send-latency front-end. A report
+ * arrives per frame and the EMA (a = 1/4) needs ~5 frames to forget a burst, so
+ * without a hold one burst of oversized frames was five step-downs in 600 ms
+ * (L0 -> L5 on a hotspot path), each barring its rung for 15 s:
+ * 75 s at 12-16 fps for a 0.6 s event. The severity jump still drops up to three
+ * rungs in one step when sends are 2-3x over budget, so a real stall is not slowed
+ * - it just takes one decision per hold instead of one per frame. */
+#define SEND_STEP_HOLD_MS    1000
+/* After video_rate_ctrl_set_cpu_bound(true): no send-latency step-down for this long.
+ * Two-way video start-up, as measured: sends spiked to 143-245 ms EMA (RTT
+ * 336-381 ms) 3-4 s after the phone feed appeared, then settled at 25-35 ms.
+ * 10 s, not 5 (same day, later build): both local and remote sessions still stepped
+ * down at 5.3-5.7 s (EMA 204-210 ms), one decision after the grace ran out. */
+#define CPU_BOUND_GRACE_MS   10000
+/* 80%, not 60%: sends on the hosted Wi-Fi path average 15-20 ms against a
+ * 40-50 ms budget, so 60% (24-30 ms) was crossed by ordinary spikes, which reset the
+ * recovery dwell every time - each rung took 5-9 s instead of 3, and a new session
+ * needed 15-17 s to reach 25 fps. Congestion still needs 130% of budget. */
+#define HEALTHY_NUM          8
 #define HEALTHY_DEN          10
 
 /* Recovery gate. Deliberately slower than degradation (AIMD: back off fast,
@@ -192,6 +210,13 @@ static const vrate_rung_t LADDER[] = {
  * per interval, so a link that genuinely improves is still found - just not
  * immediately, and not repeatedly. */
 #define PROBE_BAR_DECAY_MS   60000
+/* First-collapse decay. A rung that collapsed once on a transient (RTT 34 -> 206 ms for
+ * 20 s on the cloud path) used to cost a minute per rung on the way back:
+ * four minutes from L4 to L0 with sends already back under 15 ms. The bar now decays
+ * every 15 s after a first collapse and doubles, up to PROBE_BAR_DECAY_MS, each time a
+ * probe above the bar collapses again - so a link that genuinely saturates at a rung
+ * still ends up with TCP's ssthresh behaviour, and a blip does not. */
+#define PROBE_BAR_DECAY_MIN_MS 15000
 #define PIN_REASSERT_DWELL_MS 30000
 
 /* Recovery evaluation cadence.
@@ -213,8 +238,11 @@ struct video_rate_ctrl_s {
     uint32_t target_fps;           /* derived from level */
     uint32_t target_bitrate_bps;
     uint32_t net_ceiling_bps;      /* TWCC network ceiling; 0 = no network limit */
+    uint32_t relay_cap_bps;        /* hard cap while the selected ICE pair is a TURN relay; 0 = none */
+    bool     lan_path;             /* host-host pair: start at the top rung, not START_LEVEL */
 
     uint32_t ema_ms;               /* send-latency front-end */
+    int64_t  send_step_us;         /* last send-latency step-down (SEND_STEP_HOLD_MS) */
 
     uint32_t q_used;               /* queue front-end: latest sample */
     uint32_t q_cap;
@@ -232,6 +260,10 @@ struct video_rate_ctrl_s {
      * L+1 whenever rung L congests, and decayed one rung per PROBE_BAR_DECAY_MS. */
     uint32_t probe_bar_level;
     int64_t  probe_bar_us;
+    uint32_t bar_decay_ms;         /* current decay interval, PROBE_BAR_DECAY_MIN_MS..PROBE_BAR_DECAY_MS */
+    bool     probing;              /* climbed since the bar was last raised */
+    uint32_t join_level;           /* rung held when an extra peer joined */
+    bool     join_pending;         /* join_level is valid until that peer leaves */
 
     int64_t  last_report_us;
     bool     stale;                /* cached, so the transition can be logged once */
@@ -283,6 +315,11 @@ static struct {
     bool     fps_pin_wanted;
     bool     fps_pinned;
     int64_t  pin_released_us;
+    /* Cap on every controller's top rung, set by the application (e.g. while the
+     * device also decodes an inbound video feed and needs the CPU). 0 = none. */
+    uint32_t global_cap_bps;
+    bool     cpu_bound;      /* send time includes CPU waits: judge it at 2x */
+    int64_t  cpu_bound_since_us; /* when cpu_bound was last set; start-up grace */
 } s_agg;
 
 /* Published to the encoder task. Written under s_lock, read lock-free - which is
@@ -442,12 +479,21 @@ static uint32_t vrate_rung_fps(uint32_t level)
 }
 
 /* Effective bitrate ceiling for one controller = min(configured max, its TWCC
- * network ceiling), never below the survival floor. */
+ * network ceiling, its relay cap), never below the survival floor. */
 static uint32_t vrate_eff_max(const struct video_rate_ctrl_s *h)
 {
     uint32_t eff = s_agg.max_bitrate_bps;
     if (h->net_ceiling_bps != 0 && h->net_ceiling_bps < eff) {
         eff = h->net_ceiling_bps;
+    }
+    /* A relayed (TURN) path is the tightest link; cap the top rung so recovery
+     * never probes above what the relay+cellular leg can carry. Composes with
+     * the TWCC ceiling (both only lower), so direct/host paths are unaffected. */
+    if (h->relay_cap_bps != 0 && h->relay_cap_bps < eff) {
+        eff = h->relay_cap_bps;
+    }
+    if (s_agg.global_cap_bps != 0 && s_agg.global_cap_bps < eff) {
+        eff = s_agg.global_cap_bps;
     }
     const uint32_t flr = vrate_floor_bps();
     return (eff < flr) ? flr : eff;
@@ -459,8 +505,12 @@ static uint32_t vrate_eff_max(const struct video_rate_ctrl_s *h)
 static uint32_t vrate_ceiling_level(const struct video_rate_ctrl_s *h)
 {
     uint32_t eff = vrate_eff_max(h);
+    /* The ceiling is an estimate and the rungs are coarse (L0 -> L1 is -20%
+     * bitrate and -1 fps): a rung still fits when the ceiling is within 10% of
+     * it, so a 1% dip below the top rung does not cost a whole rung. */
+    const uint64_t tolerant = (uint64_t) eff + (uint64_t) eff / 10u;
     for (uint32_t i = 0; i < LADDER_N; i++) {
-        if (vrate_rung_bitrate(i) <= eff) {
+        if (vrate_rung_bitrate(i) <= tolerant) {
             return i;
         }
     }
@@ -490,6 +540,8 @@ static void vrate_apply_level(struct video_rate_ctrl_s *h, uint32_t level)
 static void vrate_reset_signal(struct video_rate_ctrl_s *h)
 {
     h->ema_ms          = 0;
+    h->send_step_us    = 0;
+    h->join_pending    = false;
     h->q_ema_pct       = 0;
     h->q_delta         = 0;
     h->q_primed        = false;
@@ -619,6 +671,13 @@ static bool vrate_step_down(struct video_rate_ctrl_s *h, uint32_t jump)
     /* This rung just congested, so recovery must not walk straight back into it.
      * Recorded before any early return: the fact is true even when there is nowhere
      * left to descend to, and that is exactly the case where it matters most. */
+    if (h->probing) {
+        /* The collapse followed a climb: the previous decay was too eager. */
+        h->bar_decay_ms = (h->bar_decay_ms * 2 > PROBE_BAR_DECAY_MS) ? PROBE_BAR_DECAY_MS : h->bar_decay_ms * 2;
+        h->probing = false;
+    } else if (h->probe_bar_level == 0 || h->bar_decay_ms == 0) {
+        h->bar_decay_ms = PROBE_BAR_DECAY_MIN_MS;
+    }
     if (h->level + 1 > h->probe_bar_level) {
         h->probe_bar_level = (h->level + 1 <= LADDER_N - 1) ? h->level + 1 : LADDER_N - 1;
     }
@@ -679,14 +738,18 @@ static bool vrate_mark_healthy(struct video_rate_ctrl_s *h, int64_t now)
      * eventually re-probed - but only after it has been quiet long enough that the
      * probe is not just the previous collapse repeating. */
     if (h->probe_bar_level > 0 &&
-            (now - h->probe_bar_us) >= (int64_t) PROBE_BAR_DECAY_MS * 1000) {
+            (now - h->probe_bar_us) >= (int64_t) (h->bar_decay_ms ? h->bar_decay_ms : PROBE_BAR_DECAY_MS) * 1000) {
         h->probe_bar_level--;
         h->probe_bar_us = now;
+        if (h->probe_bar_level == 0) {
+            h->bar_decay_ms = PROBE_BAR_DECAY_MIN_MS;   /* fully recovered: the next collapse starts fresh */
+        }
     }
     const uint32_t bar = h->probe_bar_level;
     if (h->level <= bar) {
         return false;   /* already as high as the evidence supports */
     }
+    h->probing = (bar > 0);   /* a climb while a bar stands is a probe */
 
     /* Jump, rather than single-step. Where fps is fixed, several deep rungs collapse
      * onto the same floor bitrate, and a single step through them spends a whole
@@ -718,6 +781,14 @@ static void vrate_reset_healthy(struct video_rate_ctrl_s *h)
 void video_rate_ctrl_init(uint32_t camera_fps, uint32_t max_bitrate_bps,
                           uint32_t width, uint32_t height, bool fps_actuable, bool fps_capped)
 {
+#if CONFIG_VIDEO_LIVE_FPS_CAP > 0
+    /* Fewer frames at the same bitrate: a deployment that prefers clean motion
+     * over motion smoothness on a tight uplink (see Kconfig). */
+    if (camera_fps > CONFIG_VIDEO_LIVE_FPS_CAP) {
+        ESP_LOGI(TAG, "live frame rate capped at %d fps (sensor %" PRIu32 ")", CONFIG_VIDEO_LIVE_FPS_CAP, camera_fps);
+        camera_fps = CONFIG_VIDEO_LIVE_FPS_CAP;
+    }
+#endif
     if (vrate_lock_init() != ESP_OK) {
         return;
     }
@@ -768,6 +839,8 @@ void video_rate_ctrl_init(uint32_t camera_fps, uint32_t max_bitrate_bps,
          * useful about the new ladder. */
         h->probe_bar_level = 0;
         h->probe_bar_us    = now;
+        h->bar_decay_ms    = PROBE_BAR_DECAY_MIN_MS;
+        h->probing         = false;
         if (h->enabled) {
             vrate_apply_level(h, vrate_start_level());
             seeded++;
@@ -894,7 +967,11 @@ void video_rate_ctrl_enable(video_rate_ctrl_handle_t h, bool enable)
     h->stale          = false;
 
     if (enable && inited) {
-        vrate_apply_level(h, vrate_start_level());
+        /* Mid-ladder guards a link that has not settled. A host-host LAN pair is
+         * the link the budget was sized for, and starting it at L3 was a 50%
+         * cut plus a 9 s climb (3 s dwell per rung) before any congestion had
+         * been seen; it starts at the top and descends on evidence. */
+        vrate_apply_level(h, h->lan_path ? 0 : vrate_start_level());
     }
     vrate_rearbitrate(now);
     lvl = h->level; fps = h->target_fps; bps = h->target_bitrate_bps;
@@ -935,6 +1012,12 @@ void video_rate_ctrl_report_send_ms(video_rate_ctrl_handle_t h, uint32_t send_ms
 
     h->ema_ms = (h->ema_ms * (EMA_A_DEN - EMA_A_NUM) + send_ms * EMA_A_NUM) / EMA_A_DEN;
     uint32_t budget_ms = 1000u / (h->target_fps ? h->target_fps : 1u);
+    if (s_agg.cpu_bound) {
+        /* See video_rate_ctrl_set_cpu_bound(): the same thresholds, against twice
+         * the time, so only a send that is late by more than CPU sharing explains
+         * still counts as the network. */
+        budget_ms *= 2u;
+    }
 
     /* Normalised so 100 == this controller's congestion threshold, which is what
      * makes a latency controller and a queue controller comparable in the stats. */
@@ -948,12 +1031,25 @@ void video_rate_ctrl_report_send_ms(video_rate_ctrl_handle_t h, uint32_t send_ms
          * work (reports arrive only as fast as frames send, which collapses
          * exactly when congested). Self-arrests as ema falls back under budget. */
         uint32_t jump = 1;
-        if (h->ema_ms >= (uint32_t)budget_ms * 3) {
+        bool in_grace = s_agg.cpu_bound &&
+                        (now - s_agg.cpu_bound_since_us) < (int64_t)CPU_BOUND_GRACE_MS * 1000;
+        if (in_grace) {
+            /* Both streams are starting (keyframes each way, the decoder spinning up):
+             * a step taken now bars its rung for the probe-bar decay, 30 s at 12 fps
+             * for a 3 s transient. Hold the rung; persistent congestion is
+             * still acted on once the grace ends. */
+            jump = 0;
+        } else if (h->ema_ms >= (uint32_t)budget_ms * 3) {
             jump = 3;
         } else if (h->ema_ms >= (uint32_t)budget_ms * 2) {
             jump = 2;
         }
-        moved = vrate_step_down(h, jump);
+        if (jump != 0 && now - h->send_step_us >= (int64_t)SEND_STEP_HOLD_MS * 1000) {
+            moved = vrate_step_down(h, jump);
+            if (moved) {
+                h->send_step_us = now;
+            }
+        }
     } else if (h->ema_ms * HEALTHY_DEN < (uint32_t)budget_ms * HEALTHY_NUM) {
         moved = vrate_mark_healthy(h, now);
         up    = moved;
@@ -1335,6 +1431,192 @@ void video_rate_ctrl_set_network_ceiling_bps(video_rate_ctrl_handle_t h, uint32_
     }
 }
 
+void video_rate_ctrl_set_lan_path(video_rate_ctrl_handle_t h, bool lan)
+{
+    if (h == NULL || s_lock == NULL) {
+        return;
+    }
+    char     name[VRATE_NAME_LEN];
+    uint32_t lvl = 0, fps = 0, bps = 0;
+    bool     lifted = false;
+    const int64_t now = esp_timer_get_time();
+    vrate_lock();
+    if (h->in_use) {
+        h->lan_path = lan;
+        /* The path is learned at ICE CONNECTED, but adaptation is switched on by the
+         * first TWCC feedback, which arrives earlier - so the LAN start rung in
+         * video_rate_ctrl_enable() never applied and every LAN session began at the
+         * mid-ladder rung and spent 15 s climbing. If this controller is
+         * still sitting untouched on its start rung, move it to the top now. */
+        if (lan && h->enabled && s_agg.inited && h->level == vrate_start_level() &&
+                h->probe_bar_level == 0 && h->send_step_us == 0 && h->level > 0) {
+            vrate_apply_level(h, 0);
+            vrate_reset_healthy(h);
+            vrate_rearbitrate(now);
+            lifted = true;
+            lvl = h->level; fps = h->target_fps; bps = h->target_bitrate_bps;
+            strlcpy(name, h->name, sizeof(name));
+        }
+    }
+    vrate_unlock();
+    if (lifted) {
+        ESP_LOGI(TAG, "'%s' LAN path: L%" PRIu32 " (%" PRIu32 "fps/%" PRIu32 "bps) from the start rung",
+                 name, lvl, fps, bps);
+    }
+}
+
+uint32_t video_rate_ctrl_max_bitrate_bps(void)
+{
+    return s_agg.inited ? s_agg.max_bitrate_bps : 0;
+}
+
+void video_rate_ctrl_note_peer_joined(video_rate_ctrl_handle_t h)
+{
+    if (h == NULL || s_lock == NULL) {
+        return;
+    }
+    vrate_lock();
+    if (h->in_use && h->enabled && !h->join_pending) {
+        h->join_level   = h->level;
+        h->join_pending = true;
+    }
+    vrate_unlock();
+}
+
+void video_rate_ctrl_note_peer_left(video_rate_ctrl_handle_t h)
+{
+    if (h == NULL || s_lock == NULL) {
+        return;
+    }
+    char     name[VRATE_NAME_LEN];
+    uint32_t lvl = 0, bar = 0, restored_to = 0;
+    bool     cleared = false, restored = false;
+    const int64_t now = esp_timer_get_time();
+    vrate_lock();
+    if (h->in_use && h->enabled) {
+        bar = h->probe_bar_level;
+        lvl = h->level;
+        /* Same reasoning as the re-init path: the evidence behind the bar was
+         * gathered against a peer set that no longer exists. */
+        h->probe_bar_level = 0;
+        h->probe_bar_us    = now;
+        h->bar_decay_ms    = PROBE_BAR_DECAY_MIN_MS;
+        h->probing         = false;
+        vrate_reset_healthy(h);
+        cleared = (bar > 0 || lvl > 0);
+        /* The rung held before the extra peer joined was proven on the link that
+         * remains; the dive since then was the cost of writing every frame twice.
+         * Go straight back instead of one rung per 3 s (L4 -> L0 took 12 s on a
+         * view switch). A link that really did get worse meanwhile is
+         * caught by the next few sends. */
+        if (h->join_pending) {
+            h->join_pending = false;
+            if (h->join_level < h->level) {
+                vrate_apply_level(h, h->join_level);
+                restored    = true;
+                restored_to = h->level;
+                vrate_rearbitrate(now);
+            }
+        }
+        strlcpy(name, h->name, sizeof(name));
+    }
+    vrate_unlock();
+    if (restored) {
+        ESP_LOGI(TAG, "'%s' peer left: back to L%" PRIu32 " held before it joined (was L%" PRIu32 ")",
+                 name, restored_to, lvl);
+    } else if (cleared) {
+        ESP_LOGI(TAG, "'%s' peer left: probe bar L%" PRIu32 " cleared, re-probing up from L%" PRIu32,
+                 name, bar, lvl);
+    }
+}
+
+void video_rate_ctrl_set_relay_cap_bps(video_rate_ctrl_handle_t h, uint32_t bps)
+{
+    if (h == NULL || s_lock == NULL) {
+        return;
+    }
+    bool     moved = false;
+    char     name[VRATE_NAME_LEN];
+    uint32_t lvl = 0, fps = 0, tbps = 0;
+
+    int64_t now = esp_timer_get_time();
+    vrate_lock();
+    if (!h->in_use || h->relay_cap_bps == bps) {
+        vrate_unlock();
+        return;
+    }
+    /* Same rules as the network ceiling: recorded while disabled, acted on only
+     * when this controller is steering the encoder. */
+    h->relay_cap_bps = bps;
+    if (h->enabled && s_agg.inited) {
+        uint32_t prev = h->level;
+        vrate_apply_level(h, h->level);
+        moved = (h->level != prev);
+        if (moved) {
+            vrate_rearbitrate(now);
+        }
+    }
+    strlcpy(name, h->name, sizeof(name));
+    lvl = h->level; fps = h->target_fps; tbps = h->target_bitrate_bps;
+    vrate_unlock();
+
+    ESP_LOGI(TAG, "'%s' relay cap %s (%" PRIu32 "bps)%s L%" PRIu32
+             " (%" PRIu32 "fps/%" PRIu32 "bps)", name, bps ? "on" : "off", bps,
+             moved ? ":" : ", still at", lvl, fps, tbps);
+}
+
+void video_rate_ctrl_set_global_cap_bps(uint32_t bps)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    bool moved = false;
+    vrate_lock();
+    if (s_agg.global_cap_bps == bps) {
+        vrate_unlock();
+        return;
+    }
+    /* Same rules as the per-controller caps: in force for every controller, acted
+     * on now for the ones steering the encoder. Lowering snaps the rung down;
+     * clearing only lifts the ceiling, recovery climbs back on evidence. */
+    s_agg.global_cap_bps = bps;
+    if (s_agg.inited) {
+        for (int i = 0; i < CONFIG_VIDEO_RATE_CTRL_MAX; i++) {
+            struct video_rate_ctrl_s *h = &s_ctrl[i];
+            if (!h->in_use || !h->enabled) {
+                continue;
+            }
+            uint32_t prev = h->level;
+            vrate_apply_level(h, h->level);
+            moved |= (h->level != prev);
+        }
+        if (moved) {
+            vrate_rearbitrate(now);
+        }
+    }
+    vrate_unlock();
+    ESP_LOGI(TAG, "global cap %s (%" PRIu32 " bps)%s", bps ? "on" : "off", bps,
+             moved ? ", rungs lowered" : "");
+}
+
+void video_rate_ctrl_set_cpu_bound(bool cpu_bound)
+{
+    if (s_lock == NULL) {
+        return;
+    }
+    vrate_lock();
+    bool changed = (s_agg.cpu_bound != cpu_bound);
+    s_agg.cpu_bound = cpu_bound;
+    if (changed && cpu_bound) {
+        s_agg.cpu_bound_since_us = esp_timer_get_time();
+    }
+    vrate_unlock();
+    if (changed) {
+        ESP_LOGI(TAG, "send-latency tolerance %s", cpu_bound ? "2x (CPU-bound)" : "normal");
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Encoder-task side: lock-free                                               */
 /* ------------------------------------------------------------------------- */
@@ -1377,6 +1659,22 @@ uint32_t video_rate_ctrl_target_fps(void)
      * expiry instead, and a target lowered by a controller that has since gone stale is
      * corrected on the pump's next read. */
     return atomic_load(&s_pub_target_fps);
+}
+
+/* Encoded frames waiting in a real-time sender's queue at which the encoder starts
+ * skipping raw frames. 3 = ~150 ms of backlog at 20 fps; the WebRTC queue is 8 deep, so
+ * a keyframe-sized stall is absorbed long before anything is dropped encoded. */
+#define SEND_BACKLOG_SKIP_FRAMES  3
+static _Atomic uint32_t s_send_backlog;
+
+void video_rate_ctrl_report_send_backlog(uint32_t queued)
+{
+    atomic_store(&s_send_backlog, queued);
+}
+
+bool video_rate_ctrl_send_backlogged(void)
+{
+    return atomic_load(&s_send_backlog) >= SEND_BACKLOG_SKIP_FRAMES;
 }
 
 uint32_t video_rate_ctrl_pull_bitrate_bps(void)

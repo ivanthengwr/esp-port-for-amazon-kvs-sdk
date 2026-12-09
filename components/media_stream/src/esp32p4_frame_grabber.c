@@ -768,6 +768,23 @@ static void h264_raw_sink_on_frame(const video_raw_frame_t *raw, void *user)
         h264_enc_set_bitrate(new_bitrate);
     }
 
+    /* Sender backed up (a keyframe still going out): skip this frame before it is
+     * encoded. Skipping raw costs one frame interval; dropping an encoded frame at a
+     * full queue costs a resync and another keyframe. See
+     * video_rate_ctrl_report_send_backlog(). */
+    if (video_rate_ctrl_send_backlogged()) {
+        static uint32_t backlog_skips;
+        static int64_t  backlog_log_us;
+        backlog_skips++;
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - backlog_log_us >= 5000000) {
+            ESP_LOGI(TAG, "sender backlog: skipped %" PRIu32 " raw frame(s) before encode",
+                     backlog_skips);
+            backlog_log_us = now_us;
+        }
+        return;
+    }
+
     const uint8_t *src     = raw->buffer;
     size_t         src_len = raw->len;
 
@@ -1114,6 +1131,10 @@ static esp_err_t register_raw_sink(void)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* Scaled encode: the bus hands this sink a PPA-scaled copy (its own buffer, in the
+     * encoder's YUV layout) instead of the camera frame. See CONFIG_VIDEO_ENC_WIDTH. */
+    const bool     scaled = !passthrough && CONFIG_VIDEO_ENC_WIDTH > 0 && CONFIG_VIDEO_ENC_HEIGHT > 0;
+
     if (s_enc_sink != NULL) {
         if (s_enc_sink_fourcc == want_fourcc) {
             return ESP_OK;               /* Already subscribed to this format; nothing to do. */
@@ -1130,10 +1151,10 @@ static esp_err_t register_raw_sink(void)
 
     const video_raw_sink_config_t cfg = {
         .name       = passthrough ? "h264-pass" : "h264-enc",
-        .mode       = convert ? VIDEO_RAW_MODE_CONVERTED : VIDEO_RAW_MODE_PASSTHROUGH,
-        .want_fourcc = convert ? want_fourcc : 0,
-        .want_width  = cam_res.width,
-        .want_height = cam_res.height,
+        .mode       = (convert || scaled) ? VIDEO_RAW_MODE_CONVERTED : VIDEO_RAW_MODE_PASSTHROUGH,
+        .want_fourcc = (convert || scaled) ? want_fourcc : 0,
+        .want_width  = scaled ? CONFIG_VIDEO_ENC_WIDTH : cam_res.width,
+        .want_height = scaled ? CONFIG_VIDEO_ENC_HEIGHT : cam_res.height,
         .on_frame   = passthrough ? h264_passthrough_sink_on_frame : h264_raw_sink_on_frame,
         .user       = NULL,
         .task_stack = CONFIG_VIDEO_ENCODER_TASK_STACK_SIZE,
@@ -1543,6 +1564,18 @@ esp_err_t esp32p4_frame_grabber_init(void)
                  cfg.enc_cfg.res.width, cfg.enc_cfg.res.height, cfg.enc_cfg.fps);
     }
 
+    /* The link budget below scales with the CAMERA height (the uplink does not care how
+     * many pixels the encoder was given); the encoder itself gets the scaled geometry. */
+    const uint32_t link_height = cfg.enc_cfg.res.height;
+#if CONFIG_VIDEO_ENC_WIDTH > 0 && CONFIG_VIDEO_ENC_HEIGHT > 0
+    if (cfg.enc_cfg.res.width != CONFIG_VIDEO_ENC_WIDTH || cfg.enc_cfg.res.height != CONFIG_VIDEO_ENC_HEIGHT) {
+        ESP_LOGI(TAG, "scaled encode: camera %dx%d -> encoder %dx%d (PPA, on the encoder task)",
+                 cfg.enc_cfg.res.width, cfg.enc_cfg.res.height, CONFIG_VIDEO_ENC_WIDTH, CONFIG_VIDEO_ENC_HEIGHT);
+        cfg.enc_cfg.res.width = CONFIG_VIDEO_ENC_WIDTH;
+        cfg.enc_cfg.res.height = CONFIG_VIDEO_ENC_HEIGHT;
+    }
+#endif
+
     /* Encoder bitrate ceiling = rate-controller max, derived as
      *     max = LINK_BASE * (height / REF_HEIGHT)
      * LINK_BASE is the link's sustainable budget (~1 Mbps on a contended 2.4 GHz
@@ -1551,10 +1584,9 @@ esp_err_t esp32p4_frame_grabber_init(void)
      * reproduces the 1M/1.5M (2.4G) and 2M/3M (5G) tiers from one base + a
      * ratio, and degrades sanely for smaller resolutions. The controller sheds
      * down to a flat ~256 Kbps survival floor; QP bounds cap per-frame quality. */
-    #define LINK_BASE_BITRATE_BPS   (1024 * 1024)   /* 2.4 GHz budget */
+    #define LINK_BASE_BITRATE_BPS   ((uint32_t)CONFIG_VIDEO_LINK_BASE_KBPS * 1024u)  /* 1024 = 2.4 GHz budget */
     #define REF_HEIGHT              720
-    cfg.enc_cfg.rc.bitrate = (uint32_t)(((uint64_t)LINK_BASE_BITRATE_BPS *
-                                         cfg.enc_cfg.res.height) / REF_HEIGHT);
+    cfg.enc_cfg.rc.bitrate = (uint32_t)(((uint64_t)LINK_BASE_BITRATE_BPS * link_height) / REF_HEIGHT);
     /* qp_max raised to 46 so high-motion frames compress harder and stay
      * within the 2.4 GHz C6 uplink budget. At the old ceilings (40 / 42)
      * full-frame motion produced 20-32 KB frames that took 200-305 ms to
@@ -1562,18 +1594,21 @@ esp_err_t esp32p4_frame_grabber_init(void)
      * motion blur for stable fps; static scenes are unaffected (qp_min
      * unchanged, so quality stays high when there's bitrate headroom). */
     if (cfg.enc_cfg.res.height <= 720) {
-        cfg.enc_cfg.rc.qp_min = 32;
-        cfg.enc_cfg.rc.qp_max = 51;
+        cfg.enc_cfg.rc.qp_min = CONFIG_VIDEO_ENC_QP_MIN;
+        cfg.enc_cfg.rc.qp_max = CONFIG_VIDEO_ENC_QP_MAX;
     } else {
-        cfg.enc_cfg.rc.qp_min = 35;
-        cfg.enc_cfg.rc.qp_max = 51;
+        cfg.enc_cfg.rc.qp_min = CONFIG_VIDEO_ENC_QP_MIN + 3 > 51 ? 51 : CONFIG_VIDEO_ENC_QP_MIN + 3;
+        cfg.enc_cfg.rc.qp_max = CONFIG_VIDEO_ENC_QP_MAX;
+    }
+    if (cfg.enc_cfg.rc.qp_min > cfg.enc_cfg.rc.qp_max) {
+        cfg.enc_cfg.rc.qp_min = cfg.enc_cfg.rc.qp_max;
     }
     /* GOP trades steady-state bitrate against packet-loss recovery latency:
      * a shorter interval means the decoder resyncs at the next periodic IDR
      * soon after any loss, but keyframes are the largest frames so more of
      * them costs bandwidth. On the flaky 2.4GHz uplink, bounded recovery wins
      * over a leaner steady state. 15 = IDR every ~0.6s at 25fps / ~1s at 15fps. */
-    cfg.enc_cfg.gop = 15;
+    cfg.enc_cfg.gop = CONFIG_VIDEO_ENC_GOP;
 
 #if MEDIA_STREAM_HAS_SW_H264_ENC
     /* The software encoder runs well below the sensor's rate (about 11 fps at QVGA on an
@@ -1600,6 +1635,8 @@ esp_err_t esp32p4_frame_grabber_init(void)
     cfg.enc_cfg.pic_type = (h264_enc_input_for(cam_fourcc) == VIDEO_FOURCC_YUYV)
                            ? ESP_H264_RAW_FMT_YUYV : ESP_H264_RAW_FMT_I420;
 #endif
+    ESP_LOGI(TAG, "encoder ceiling %" PRIu32 " kbps, qp %u..%u, gop %u", cfg.enc_cfg.rc.bitrate / 1000,
+             cfg.enc_cfg.rc.qp_min, cfg.enc_cfg.rc.qp_max, cfg.enc_cfg.gop);
 #else
     cfg.read_cb = &data_read_callback,
     cfg.write_cb = &data_write_callback,

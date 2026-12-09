@@ -66,13 +66,21 @@ typedef struct {
 
 static enc_data_t enc_data;
 
-/* PLI-driven keyframe request. The HW encoder has no force-IDR API and the
- * input-frame struct has no per-frame intra flag, so the only lever is GOP:
- * we drop GOP to 1 (every frame intra) and hold it there until an IDR is
- * actually emitted, then restore the configured GOP. Holding-until-emitted is
- * deliberate — it's robust to whether the GOP register takes effect on this
- * frame or the next. Set from the RTCP task (PLI handler), consumed in the
- * encode task. */
+/* PLI-driven keyframe request. esp_h264 >= 1.3.7 has esp_h264_enc_force_idr():
+ * the next encoded frame is an IDR and the configured GOP is untouched. (The
+ * old GOP=1-then-restore trick would now cost two IDRs in a row, because a GOP
+ * change itself forces an IDR.) Set from the RTCP task (PLI handler), consumed
+ * in the encode task.
+ *
+ * Which esp_h264 is linked is the project's choice: components/esp_h264 (1.4.1)
+ * only when the project manifest overrides it (see its README-LOCAL.md),
+ * otherwise the registry 1.0.4 that esp_video pins, which has no force-IDR. So
+ * the function is referenced weakly and is NULL on 1.0.4, where the encoder
+ * falls back to GOP=1 held until an IDR is actually emitted, then restores the
+ * configured GOP. The weak reference resolves on 1.4.1 because the function
+ * lives in esp_h264_enc_param.c next to esp_h264_enc_set_bitrate(), which this
+ * file references strongly, so that object is always linked. */
+extern esp_h264_err_t esp_h264_enc_force_idr(esp_h264_enc_param_handle_t handle) __attribute__((weak));
 static volatile bool s_idr_requested = false;
 /* Set with s_idr_requested when the request must not wait out the cooldown below. */
 static volatile bool s_idr_now = false;
@@ -90,6 +98,21 @@ static void hw_enc_set_gop(uint8_t gop)
     if (esp_h264_enc_hw_get_param_hd(enc_data.enc, &param_hd) == ESP_H264_ERR_OK && param_hd) {
         esp_h264_enc_set_gop(&param_hd->base, gop);
     }
+}
+
+static void hw_enc_force_idr(void)
+{
+    if (esp_h264_enc_force_idr == NULL) {
+        hw_enc_set_gop(1);
+        s_gop_overridden = true;
+        ESP_LOGW(TAG, "PLI: forcing keyframe (GOP=1 until IDR emitted)");
+        return;
+    }
+    esp_h264_enc_param_hw_handle_t param_hd = NULL;
+    if (esp_h264_enc_hw_get_param_hd(enc_data.enc, &param_hd) == ESP_H264_ERR_OK && param_hd) {
+        esp_h264_enc_force_idr(&param_hd->base);
+    }
+    ESP_LOGW(TAG, "PLI: forcing keyframe (next frame is an IDR)");
 }
 
 esp_err_t esp_h264_hw_enc_request_idr(void)
@@ -220,9 +243,7 @@ esp_err_t esp_h264_hw_enc_encode_frame_borrow(uint8_t *frame, size_t frame_len,
         int64_t now_us = esp_timer_get_time();
         if (unthrottled || now_us - s_last_idr_force_us >= IDR_FORCE_MIN_INTERVAL_US) {
             s_last_idr_force_us = now_us;
-            hw_enc_set_gop(1);
-            s_gop_overridden = true;
-            ESP_LOGW(TAG, "PLI: forcing keyframe (GOP=1 until IDR emitted)");
+            hw_enc_force_idr();
         }
         /* else: within cooldown — a recent keyframe already serves this PLI */
     }
@@ -341,7 +362,7 @@ esp_err_t esp_h264_hw_enc_set_reset_request()
 
 #define MIN_BITRTATE_DELTA  (10 * 1024)
 #define MIN_BITRATE         (100 * 1024)
-#define MAX_BITRATE         (2 * 1024 * 1024)
+#define MAX_BITRATE         (8 * 1024 * 1024)   /* clamp only; the rate controller's ceiling (VIDEO_LINK_BASE_KBPS) is the real limit */
 esp_err_t esp_h264_hw_enc_set_bitrate(uint32_t bitrate)
 {
     // ESP_LOGI(TAG, "received bitrate suggestion: %d", (int) bitrate);

@@ -29,6 +29,9 @@
 #include "esp_imgfx_color_convert.h"
 #include "esp_imgfx_scale.h"
 #endif
+#if MEDIA_STREAM_HAS_PPA
+#include "driver/ppa.h"
+#endif
 
 /* Extern declarations for P4 snapshot interceptor functions */
 extern esp_err_t esp32p4_snapshot_intercept_frame(uint8_t *buf, size_t buf_size,
@@ -42,6 +45,51 @@ extern esp_err_t esp32p4_snapshot_direct_grab(uint8_t *buf, size_t buf_size,
 #endif
 
 static const char *TAG = "video_capture_adapter";
+
+#if MEDIA_STREAM_HAS_JPEG_SNAPSHOT
+/* One JPEG encoder engine for every snapshot path, created once and kept.
+ * Its DMA descriptors need contiguous internal RAM, which is scarce and
+ * fragmented while WebRTC streams: creating an engine per snapshot failed
+ * with ESP_ERR_NO_MEM exactly when the recorder needed it. A mutex serialises
+ * the callers (analyzer, poster, storyboard, UI screenshot). */
+static jpeg_encoder_handle_t s_jpeg_enc;
+static SemaphoreHandle_t s_jpeg_enc_lock;
+
+esp_err_t video_capture_jpeg_encoder_prepare(void)
+{
+    if (!s_jpeg_enc_lock) {
+        s_jpeg_enc_lock = xSemaphoreCreateMutex();
+        if (!s_jpeg_enc_lock) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (s_jpeg_enc) {
+        return ESP_OK;
+    }
+    jpeg_encode_engine_cfg_t enc_cfg = { .intr_priority = 0, .timeout_ms = 3000 };
+    esp_err_t ret = jpeg_new_encoder_engine(&enc_cfg, &s_jpeg_enc);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to create JPEG encoder engine: %s", esp_err_to_name(ret));
+        s_jpeg_enc = NULL;
+    }
+    return ret;
+}
+
+/* Returns the engine with its lock held, or NULL. Pair with jpeg_encoder_release(). */
+static jpeg_encoder_handle_t jpeg_encoder_acquire(void)
+{
+    if (video_capture_jpeg_encoder_prepare() != ESP_OK) {
+        return NULL;
+    }
+    xSemaphoreTake(s_jpeg_enc_lock, portMAX_DELAY);
+    return s_jpeg_enc;
+}
+
+static void jpeg_encoder_release(void)
+{
+    xSemaphoreGive(s_jpeg_enc_lock);
+}
+#endif /* MEDIA_STREAM_HAS_JPEG_SNAPSHOT */
 
 typedef struct {
     video_capture_config_t config;
@@ -468,6 +516,92 @@ static esp_err_t convert_yuv420_to_rgb565(const uint8_t *yuv_buf, size_t yuv_len
 }
 #endif
 
+#if CONFIG_ESP_REV_MIN_FULL >= 300
+/**
+ * Downscale a camera YUV420 frame to out_w x out_h RGB565 with the PPA.
+ *
+ * Same PPA SRM path the LCD preview uses (proven on the OV2710 O_UYY_E_VYY
+ * layout), so the result feeds the HW JPEG encoder as RGB565. Only exact
+ * integer-pixel scale factors are accepted; anything else returns
+ * ESP_ERR_NOT_SUPPORTED and the caller keeps the native frame.
+ */
+static esp_err_t ppa_downscale_to_rgb565(const uint8_t *yuv_buf, uint16_t width, uint16_t height,
+                                         uint16_t out_w, uint16_t out_h,
+                                         uint8_t **rgb_out, size_t *rgb_len)
+{
+    static ppa_client_handle_t s_ppa = NULL;
+
+    /* PPA needs even YUV420 geometry, and its scale factor is quantised in
+     * steps of 1/16: 0.5 is exact, 0.4 is not, and a rounded factor produces
+     * an output whose rows no longer match the picture buffer, which comes out
+     * of the JPEG encoder as a smeared, washed-out frame. So require the scale
+     * to be a whole number of sixteenths, and an output the JPEG encoder
+     * accepts: width a multiple of 16, height a multiple of 8 (640x360 has
+     * shipped for days). Anything else keeps the native frame. */
+    if ((width & 1) || (height & 1) || (out_w & 15) || (out_h & 7)) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if ((out_w * 16) % width != 0 || (out_h * 16) % height != 0) {
+        ESP_LOGW(TAG, "downscale %ux%u -> %ux%u is not a 1/16-step PPA scale; using native",
+                 width, height, out_w, out_h);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    float sx = (float)out_w / (float)width;
+    float sy = (float)out_h / (float)height;
+    if (sx < 1.0f / 16 || sy < 1.0f / 16) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    if (!s_ppa) {
+        ppa_client_config_t cfg = { .oper_type = PPA_OPERATION_SRM };
+        esp_err_t r = ppa_register_client(&cfg, &s_ppa);
+        if (r != ESP_OK) {
+            ESP_LOGE(TAG, "PPA client register failed: %s", esp_err_to_name(r));
+            return r;
+        }
+    }
+
+    size_t out_size = (size_t)out_w * out_h * 2;
+    uint8_t *out = heap_caps_aligned_calloc(64, 1, out_size, MALLOC_CAP_SPIRAM);
+    if (!out) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    ppa_srm_oper_config_t srm = {
+        .in.buffer = yuv_buf,
+        .in.pic_w = width,
+        .in.pic_h = height,
+        .in.block_w = width,
+        .in.block_h = height,
+        .in.block_offset_x = 0,
+        .in.block_offset_y = 0,
+        .in.srm_cm = PPA_SRM_COLOR_MODE_YUV420,
+        .out.buffer = out,
+        .out.buffer_size = out_size,
+        .out.pic_w = out_w,
+        .out.pic_h = out_h,
+        .out.block_offset_x = 0,
+        .out.block_offset_y = 0,
+        .out.srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .scale_x = sx,
+        .scale_y = sy,
+        .rgb_swap = 0,
+        .byte_swap = 0,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    esp_err_t r = ppa_do_scale_rotate_mirror(s_ppa, &srm);
+    if (r != ESP_OK) {
+        ESP_LOGW(TAG, "PPA downscale failed: %s", esp_err_to_name(r));
+        free(out);
+        return r;
+    }
+    *rgb_out = out;
+    *rgb_len = out_size;
+    return ESP_OK;
+}
+#endif
+
 /**
  * One-shot JPEG encode: creates a HW JPEG encoder, encodes one frame, and
  * deletes the encoder. Suitable for infrequent snapshot captures.
@@ -485,7 +619,8 @@ static esp_err_t jpeg_one_shot_encode(uint8_t *yuv_buf, size_t yuv_len,
                                       uint16_t width, uint16_t height,
                                       uint8_t quality,
                                       uint16_t out_w, uint16_t out_h,
-                                      uint8_t **jpeg_out, size_t *jpeg_len)
+                                      uint8_t **jpeg_out, size_t *jpeg_len,
+                                      uint16_t *enc_w, uint16_t *enc_h)
 {
     if (!yuv_buf || !jpeg_out || !jpeg_len || width == 0 || height == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -561,19 +696,36 @@ static esp_err_t jpeg_one_shot_encode(uint8_t *yuv_buf, size_t yuv_len,
     /* P4 rev >= 3: HW encoder supports YUV420 natively */
     src_type = JPEG_ENCODE_IN_FORMAT_YUV420;
     sub_sample = JPEG_DOWN_SAMPLING_YUV420;
-    if (out_w != 0 && out_h != 0) {
-        ESP_LOGW(TAG, "Snapshot downscale not implemented on the YUV420 path; using native %" PRIu16 "x%" PRIu16, width, height);
+    if (out_w != 0 && out_h != 0 && out_w <= width && out_h <= height &&
+        (out_w != width || out_h != height)) {
+        /* Downscale with the PPA (YUV420 -> RGB565), then encode RGB565. */
+        size_t scaled_len = 0;
+        uint64_t t0 = esp_timer_get_time();
+        ret = ppa_downscale_to_rgb565(yuv_buf, width, height, out_w, out_h, &scaled_buf, &scaled_len);
+        if (ret == ESP_OK) {
+            enc_src = scaled_buf;
+            enc_src_len = scaled_len;
+            width = out_w;
+            height = out_h;
+            src_type = JPEG_ENCODE_IN_FORMAT_RGB565;
+            ESP_LOGI(TAG, "Downscaled snapshot to %" PRIu16 "x%" PRIu16 " in %" PRIu32 " us (PPA)",
+                     out_w, out_h, (uint32_t)(esp_timer_get_time() - t0));
+        } else {
+            ESP_LOGW(TAG, "Snapshot downscale unavailable (%s); using native %" PRIu16 "x%" PRIu16,
+                     esp_err_to_name(ret), width, height);
+            ret = ESP_OK;
+        }
+    } else if (out_w != 0 && out_h != 0 && (out_w > width || out_h > height)) {
+        ESP_LOGI(TAG, "Requested %" PRIu16 "x%" PRIu16 " exceeds raw %" PRIu16 "x%" PRIu16 "; using native",
+                 out_w, out_h, width, height);
     }
 #endif
 
-    /* Create a temporary JPEG encoder engine */
-    jpeg_encode_engine_cfg_t enc_cfg = {
-        .intr_priority = 0,
-        .timeout_ms = 3000,
-    };
-    ret = jpeg_new_encoder_engine(&enc_cfg, &encoder);
-    if (ret != ESP_OK || !encoder) {
-        ESP_LOGE(TAG, "Failed to create JPEG encoder engine: %s", esp_err_to_name(ret));
+    /* Shared, persistent JPEG encoder engine (see jpeg_encoder_acquire). */
+    encoder = jpeg_encoder_acquire();
+    if (!encoder) {
+        ESP_LOGE(TAG, "JPEG encoder engine unavailable");
+        ret = ESP_ERR_NO_MEM;
         goto cleanup;
     }
 
@@ -609,13 +761,19 @@ static esp_err_t jpeg_one_shot_encode(uint8_t *yuv_buf, size_t yuv_len,
     *jpeg_out = out_buf;
     *jpeg_len = (size_t)out_len;
     out_buf = NULL;  /* Ownership transferred to caller */
+    if (enc_w) {
+        *enc_w = width;
+    }
+    if (enc_h) {
+        *enc_h = height;
+    }
 
     ESP_LOGI(TAG, "JPEG snapshot encoded: %" PRIu16 "x%" PRIu16 " quality=%" PRIu8 " size=%" PRIu32,
              width, height, quality, out_len);
 
 cleanup:
     if (encoder) {
-        jpeg_del_encoder_engine(encoder);
+        jpeg_encoder_release();
     }
     free(conv_buf);
     free(scaled_buf);
@@ -667,9 +825,10 @@ static size_t snapshot_raw_buffer_size(void)
     return SNAPSHOT_MAX_RAW_FRAME_SIZE;
 }
 
-esp_err_t video_capture_get_snapshot_scaled(uint8_t **jpeg_buf, size_t *jpeg_len,
-                                            uint8_t quality, uint16_t out_width,
-                                            uint16_t out_height, uint32_t timeout_ms)
+esp_err_t video_capture_get_snapshot_ex(uint8_t **jpeg_buf, size_t *jpeg_len,
+                                        uint8_t quality, uint16_t out_width,
+                                        uint16_t out_height, uint32_t timeout_ms,
+                                        uint16_t *jpeg_width, uint16_t *jpeg_height)
 {
     if (!jpeg_buf || !jpeg_len) {
         return ESP_ERR_INVALID_ARG;
@@ -707,11 +866,95 @@ esp_err_t video_capture_get_snapshot_scaled(uint8_t **jpeg_buf, size_t *jpeg_len
 
     /* JPEG-encode the raw frame (optionally downscaled to out_width x out_height) */
     ret = jpeg_one_shot_encode(raw_buf, raw_len, width, height, quality,
-                               out_width, out_height, jpeg_buf, jpeg_len);
+                               out_width, out_height, jpeg_buf, jpeg_len,
+                               jpeg_width, jpeg_height);
 
     /* Free the raw frame buffer */
     free(raw_buf);
 
+    return ret;
+}
+
+esp_err_t video_capture_get_snapshot_scaled(uint8_t **jpeg_buf, size_t *jpeg_len,
+                                            uint8_t quality, uint16_t out_width,
+                                            uint16_t out_height, uint32_t timeout_ms)
+{
+    return video_capture_get_snapshot_ex(jpeg_buf, jpeg_len, quality, out_width, out_height,
+                                         timeout_ms, NULL, NULL);
+}
+
+esp_err_t video_capture_jpeg_encode_rgb565(const uint8_t *rgb565, uint16_t width, uint16_t height,
+                                           uint8_t quality, uint8_t **jpeg_buf, size_t *jpeg_len)
+{
+    if (!rgb565 || !jpeg_buf || !jpeg_len || width == 0 || height == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (quality == 0 || quality > 100) {
+        quality = 80;
+    }
+    *jpeg_buf = NULL;
+    *jpeg_len = 0;
+
+    /* The HW encoder reads through DMA: give it a cache-aligned copy. It also
+     * works in 16x16 macroblocks (4:2:0), so a frame whose sides are not
+     * multiples of 16 came out as green garbage (480x270 from a raw sink). Pad
+     * each side up to 16 by repeating the last column and row; the picture is
+     * then a couple of pixels larger than asked, which no caller minds. */
+    const uint16_t pw = (uint16_t)((width + 15) & ~15u);
+    const uint16_t ph = (uint16_t)((height + 15) & ~15u);
+    size_t src_len = (size_t)pw * ph * 2;
+    uint8_t *src = heap_caps_aligned_calloc(64, 1, src_len, MALLOC_CAP_SPIRAM);
+    if (!src) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (pw == width && ph == height) {
+        memcpy(src, rgb565, src_len);
+    } else {
+        for (uint16_t y = 0; y < ph; y++) {
+            const uint8_t *row = rgb565 + (size_t)(y < height ? y : height - 1) * width * 2;
+            uint8_t *dst = src + (size_t)y * pw * 2;
+            memcpy(dst, row, (size_t)width * 2);
+            for (uint16_t x = width; x < pw; x++) {
+                memcpy(dst + (size_t)x * 2, row + (size_t)(width - 1) * 2, 2);
+            }
+        }
+    }
+    /* CPU-written buffer -> DMA reader: write dirty cache lines back first,
+     * otherwise the encoder sees stale bands (visible in UI screenshots). */
+    esp_cache_msync(src, src_len, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+
+    uint8_t *out_buf = NULL;
+    jpeg_encoder_handle_t encoder = jpeg_encoder_acquire();
+    if (!encoder) {
+        free(src);
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t ret = ESP_OK;
+    size_t out_buf_size = 0;
+    jpeg_encode_memory_alloc_cfg_t out_mem_cfg = { .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER };
+    out_buf = (uint8_t *)jpeg_alloc_encoder_mem((size_t)pw * ph, &out_mem_cfg, &out_buf_size);
+    if (!out_buf) {
+        ret = ESP_ERR_NO_MEM;
+        goto done;
+    }
+    jpeg_encode_cfg_t config = {
+        .width = pw,
+        .height = ph,
+        .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+        .sub_sample = JPEG_DOWN_SAMPLING_YUV420,
+        .image_quality = quality,
+    };
+    uint32_t out_len = 0;
+    ret = jpeg_encoder_process(encoder, &config, src, src_len, out_buf, out_buf_size, &out_len);
+    if (ret == ESP_OK) {
+        *jpeg_buf = out_buf;
+        *jpeg_len = out_len;
+        out_buf = NULL;
+    }
+done:
+    jpeg_encoder_release();
+    free(out_buf);
+    free(src);
     return ret;
 }
 
@@ -729,6 +972,30 @@ void video_capture_snapshot_free(uint8_t *jpeg_buf)
 }
 
 #else /* !MEDIA_STREAM_HAS_JPEG_SNAPSHOT */
+
+esp_err_t video_capture_jpeg_encoder_prepare(void)
+{
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t video_capture_get_snapshot_ex(uint8_t **jpeg_buf, size_t *jpeg_len,
+                                        uint8_t quality, uint16_t out_width,
+                                        uint16_t out_height, uint32_t timeout_ms,
+                                        uint16_t *jpeg_width, uint16_t *jpeg_height)
+{
+    (void)jpeg_width;
+    (void)jpeg_height;
+    return video_capture_get_snapshot_scaled(jpeg_buf, jpeg_len, quality, out_width, out_height, timeout_ms);
+}
+
+esp_err_t video_capture_jpeg_encode_rgb565(const uint8_t *rgb565, uint16_t width, uint16_t height,
+                                           uint8_t quality, uint8_t **jpeg_buf, size_t *jpeg_len)
+{
+    (void)rgb565; (void)width; (void)height; (void)quality;
+    if (jpeg_buf) *jpeg_buf = NULL;
+    if (jpeg_len) *jpeg_len = 0;
+    return ESP_ERR_NOT_SUPPORTED;
+}
 
 esp_err_t video_capture_get_snapshot_scaled(uint8_t **jpeg_buf, size_t *jpeg_len,
                                             uint8_t quality, uint16_t out_width,

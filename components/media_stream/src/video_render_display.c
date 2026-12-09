@@ -54,6 +54,7 @@
 #include "esp_imgfx_types.h"
 
 #include "video_render_display.h"
+#include "video_render_host.h"
 
 /* BSP portability shim: ESP32-P4-Function-EV-Board exposes BSP_LCD_DRAW_BUFF_SIZE
  * / BSP_LCD_DRAW_BUFF_DOUBLE as headers; the P4-EYE managed BSP only exposes
@@ -67,6 +68,18 @@
 #endif
 
 static const char *TAG = "video_render";
+
+/* Application hook: where to draw and whom to tell. Zeroed = legacy behaviour. */
+static video_render_host_t s_host;
+
+void video_render_display_set_host(const video_render_host_t *host)
+{
+    if (host) {
+        s_host = *host;
+    } else {
+        memset(&s_host, 0, sizeof(s_host));
+    }
+}
 
 /* canvas_buf + i420_scratch feed PPA / LCD via DMA — flag them DMA-capable
  * so they land in the DMA-tagged pool, cache-line aligned. */
@@ -118,80 +131,81 @@ static inline uint16_t yuv_to_rgb565(int y, int u, int v)
     return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
 }
 
-/* Pack a center-cropped I420 sub-region into a contiguous (Y || U || V)
- * buffer that esp_imgfx_color_convert_process expects.
- *
- * For src_w == dst_w && src_h >= dst_h (typical 240x320 -> 240x240 phone-
- * portrait case) the crop is purely vertical: take rows
- * [y_off, y_off + dst_h) of Y and rows [y_off/2, y_off/2 + dst_h/2) of U/V.
- *
- * Source-stride may differ from src_w (the decoder may pad), so we copy
- * row-by-row to be stride-safe.
- */
+/* Pack a centre-cropped I420 sub-region into a contiguous (Y || U || V)
+ * buffer that esp_imgfx_color_convert_process expects. The source must be at
+ * least as large as the destination in both axes; the crop is centred, with
+ * offsets rounded to even so the chroma planes stay aligned. Row-by-row copies
+ * keep it stride-safe (the decoder may pad). */
 static void pack_i420_center_crop(const uint8_t *y, const uint8_t *u, const uint8_t *v,
-                                  uint16_t src_h,
+                                  uint16_t src_w, uint16_t src_h,
                                   uint16_t y_stride, uint16_t uv_stride,
                                   uint8_t *dst_i420,
                                   uint16_t dst_w, uint16_t dst_h)
 {
-    const uint16_t y_off = (src_h > dst_h) ? (uint16_t)((src_h - dst_h) / 2) : 0;
+    const uint16_t x_off = (uint16_t)(((src_w - dst_w) / 2) & ~1u);
+    const uint16_t y_off = (uint16_t)(((src_h - dst_h) / 2) & ~1u);
+    const uint16_t cx_off = x_off >> 1;
     const uint16_t cy_off = y_off >> 1;
 
     uint8_t *dst_y_p = dst_i420;
     uint8_t *dst_u_p = dst_y_p + (size_t)dst_w * dst_h;
     uint8_t *dst_v_p = dst_u_p + (size_t)(dst_w >> 1) * (dst_h >> 1);
 
-    /* Y plane: dst_h rows of dst_w bytes. */
     for (uint16_t r = 0; r < dst_h; ++r) {
         memcpy(dst_y_p + (size_t)r * dst_w,
-               y + (size_t)(y_off + r) * y_stride,
+               y + (size_t)(y_off + r) * y_stride + x_off,
                dst_w);
     }
-    /* U / V planes: dst_h/2 rows of dst_w/2 bytes each. */
     const uint16_t uv_w = dst_w >> 1;
     const uint16_t uv_h = dst_h >> 1;
     for (uint16_t r = 0; r < uv_h; ++r) {
         memcpy(dst_u_p + (size_t)r * uv_w,
-               u + (size_t)(cy_off + r) * uv_stride,
+               u + (size_t)(cy_off + r) * uv_stride + cx_off,
                uv_w);
         memcpy(dst_v_p + (size_t)r * uv_w,
-               v + (size_t)(cy_off + r) * uv_stride,
+               v + (size_t)(cy_off + r) * uv_stride + cx_off,
                uv_w);
     }
 }
 
-/* Nearest-neighbour scale of an I420 source into an RGB565 destination.
- *
- * Used as the slow-path fallback when the input geometry rules out the
- * crop+esp_imgfx fast-path (e.g. landscape 320x240 input). For each
- * destination pixel, map to a source (Y, U, V) sample and convert. Per
- * destination row, precompute the source row pointers once and walk with
- * a running src_x accumulator to avoid a division per pixel.
- */
+/* Nearest-neighbour "cover" scale of an I420 source into an RGB565
+ * destination: the source is scaled by one factor on both axes so it fills
+ * the canvas, and whatever overhangs is cropped symmetrically. Used when the
+ * geometry rules out the crop-only esp_imgfx fast path (source smaller than
+ * the canvas in at least one axis). Per destination row the source row
+ * pointers are computed once and the columns walked with a Q16 accumulator. */
 static void render_i420_to_rgb565(const uint8_t *y, const uint8_t *u, const uint8_t *v,
                                   uint16_t src_w, uint16_t src_h,
                                   uint16_t y_stride, uint16_t uv_stride,
                                   uint16_t *dst, uint16_t dst_w, uint16_t dst_h)
 {
-    const uint32_t x_ratio_q16 = ((uint32_t)src_w << 16) / dst_w;
-    const uint32_t y_ratio_q16 = ((uint32_t)src_h << 16) / dst_h;
+    /* Smallest source-per-destination ratio keeps the sampled window inside
+     * the source in both axes. */
+    uint32_t rx = ((uint32_t)src_w << 16) / dst_w;
+    uint32_t ry = ((uint32_t)src_h << 16) / dst_h;
+    const uint32_t ratio_q16 = rx < ry ? rx : ry;
+    const uint32_t x0_q16 = (((uint32_t)src_w << 16) - ratio_q16 * dst_w) / 2;
+    const uint32_t y0_q16 = (((uint32_t)src_h << 16) - ratio_q16 * dst_h) / 2;
 
-    uint32_t src_y_q16 = 0;
-    for (uint16_t cy = 0; cy < dst_h; ++cy, src_y_q16 += y_ratio_q16) {
-        const uint32_t sy = src_y_q16 >> 16;
+    uint32_t src_y_q16 = y0_q16;
+    for (uint16_t cy = 0; cy < dst_h; ++cy, src_y_q16 += ratio_q16) {
+        uint32_t sy = src_y_q16 >> 16;
+        if (sy >= src_h) {
+            sy = src_h - 1;
+        }
         const uint8_t *row_y = y + (size_t)sy * y_stride;
         const uint8_t *row_u = u + (size_t)(sy >> 1) * uv_stride;
         const uint8_t *row_v = v + (size_t)(sy >> 1) * uv_stride;
         uint16_t *row_dst = dst + (size_t)cy * dst_w;
 
-        uint32_t src_x_q16 = 0;
-        for (uint16_t cx = 0; cx < dst_w; ++cx, src_x_q16 += x_ratio_q16) {
-            const uint32_t sx = src_x_q16 >> 16;
-            const int yv = row_y[sx];
+        uint32_t src_x_q16 = x0_q16;
+        for (uint16_t cx = 0; cx < dst_w; ++cx, src_x_q16 += ratio_q16) {
+            uint32_t sx = src_x_q16 >> 16;
+            if (sx >= src_w) {
+                sx = src_w - 1;
+            }
             const int uv_off = sx >> 1;
-            const int uv = row_u[uv_off];
-            const int vv = row_v[uv_off];
-            row_dst[cx] = yuv_to_rgb565(yv, uv, vv);
+            row_dst[cx] = yuv_to_rgb565(row_y[sx], row_u[uv_off], row_v[uv_off]);
         }
     }
 }
@@ -323,11 +337,15 @@ esp_err_t video_render_display_init(const video_render_display_cfg_t *cfg,
                                 LV_EVENT_RENDER_READY, NULL);
         render_ready_hooked = true;
     }
-    /* Clear any default styles on the active screen so the canvas gets a
-     * clean black background (matches the preview's appearance). */
-    lv_obj_remove_style_all(lv_screen_active());
-    lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(lv_screen_active(), LV_OPA_COVER, 0);
+    /* A host owns the screen layout; without one, clear the active screen's
+     * default styles so the canvas gets a clean black background. */
+    lv_obj_t *parent = s_host.get_parent ? (lv_obj_t *)s_host.get_parent(s_host.ctx) : NULL;
+    if (parent == NULL) {
+        parent = lv_screen_active();
+        lv_obj_remove_style_all(parent);
+        lv_obj_set_style_bg_color(parent, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(parent, LV_OPA_COVER, 0);
+    }
     bsp_display_unlock();
 
     struct video_render_display_ctx *ctx =
@@ -388,7 +406,7 @@ esp_err_t video_render_display_init(const video_render_display_cfg_t *cfg,
         heap_caps_free(ctx);
         return ESP_FAIL;
     }
-    ctx->canvas = lv_canvas_create(lv_screen_active());
+    ctx->canvas = lv_canvas_create(parent);
     if (ctx->canvas == NULL) {
         bsp_display_unlock();
         heap_caps_free(ctx->canvas_buf);
@@ -404,15 +422,16 @@ esp_err_t video_render_display_init(const video_render_display_cfg_t *cfg,
     lv_canvas_set_buffer(ctx->canvas, ctx->canvas_buf,
                          ctx->canvas_w, ctx->canvas_h,
                          LV_COLOR_FORMAT_RGB565);
-    lv_obj_set_pos(ctx->canvas, 0, 0);
     lv_obj_set_size(ctx->canvas, ctx->canvas_w, ctx->canvas_h);
+    lv_obj_remove_flag(ctx->canvas, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(ctx->canvas);
 
-    /* FPS overlay — top-right of the video canvas (so it overlays the
+    /* FPS overlay (legacy, no host: the host draws its own) — top-right of the video canvas (so it overlays the
      * frame instead of sitting in empty screen space on big DSI panels).
      * Parented to the canvas so it follows any future canvas re-centering
      * and so its alignment is canvas-relative. LVGL canvas re-blits won't
      * trample child widgets — they're composited over the canvas buffer. */
-    ctx->fps_label = lv_label_create(ctx->canvas);
+    ctx->fps_label = s_host.get_parent ? NULL : lv_label_create(ctx->canvas);
     if (ctx->fps_label) {
         lv_obj_set_style_text_color(ctx->fps_label, lv_color_white(), 0);
         lv_obj_set_style_bg_color(ctx->fps_label, lv_color_black(), 0);
@@ -504,13 +523,12 @@ esp_err_t video_render_display_render_i420(video_render_display_handle_t handle,
      * briefly for the canvas invalidate.  canvas_buf is our own buffer; no
      * other task touches it.
      *
-     * Fast-path: when the source width matches the canvas width and the
-     * source is at least as tall, pack a center-cropped I420 into the
-     * scratch and let esp_image_effects do the I420 -> RGB565 conversion
-     * (HW/asm-optimized on P4). Otherwise fall back to the CPU
-     * nearest-neighbour scaler. */
-    if (width == handle->canvas_w && height >= handle->canvas_h) {
-        pack_i420_center_crop(y, u, v, height, y_stride, uv_stride,
+     * Fast-path: when the source covers the canvas in both axes, pack a
+     * centre-cropped I420 into the scratch and let esp_image_effects do the
+     * I420 -> RGB565 conversion (asm-optimised on P4). A smaller source goes
+     * through the CPU cover-scaler. */
+    if (width >= handle->canvas_w && height >= handle->canvas_h) {
+        pack_i420_center_crop(y, u, v, width, height, y_stride, uv_stride,
                               handle->i420_scratch,
                               handle->canvas_w, handle->canvas_h);
         esp_imgfx_data_t in = {
@@ -554,6 +572,9 @@ esp_err_t video_render_display_render_i420(video_render_display_handle_t handle,
     }
 
     handle->frame_count++;
+    if (s_host.on_frame) {
+        s_host.on_frame(width, height, s_host.ctx);
+    }
     if (handle->frame_count == 1) {
         ESP_LOGI(TAG, "first frame rendered (src %ux%u -> canvas %ux%u)",
                  (unsigned)width, (unsigned)height,
@@ -616,6 +637,9 @@ void video_render_display_deinit(video_render_display_handle_t handle)
     ESP_LOGI(TAG, "render backend deinit (%" PRIu32 " frames rendered)",
              handle->frame_count);
     heap_caps_free(handle);
+    if (s_host.on_stop) {
+        s_host.on_stop(s_host.ctx);
+    }
 }
 
 #endif /* CONFIG_MEDIA_STREAM_ENABLE_VIDEO_PLAYER && !CONFIG_MEDIA_STREAM_PLAYER_HEADLESS */

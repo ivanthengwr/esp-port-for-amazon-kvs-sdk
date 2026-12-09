@@ -80,6 +80,13 @@ uint32_t video_rate_ctrl_target_fps(void);
 uint32_t video_rate_ctrl_pull_bitrate_bps(void);
 
 /**
+ * @brief True while a real-time sender's queue is backed up (see
+ * video_rate_ctrl_report_send_backlog()): skip this raw frame rather than encode it.
+ * Lock-free; encoder task.
+ */
+bool video_rate_ctrl_send_backlogged(void);
+
+/**
  * @brief Report what the encoder actually agreed to (UVC passthrough)
  *
  * The camera clamps freely, so the committed and requested bitrates differ and only one

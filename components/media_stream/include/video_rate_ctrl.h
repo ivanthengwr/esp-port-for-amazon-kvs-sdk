@@ -150,6 +150,101 @@ void video_rate_ctrl_report_overflow(video_rate_ctrl_handle_t h);
  */
 void video_rate_ctrl_set_network_ceiling_bps(video_rate_ctrl_handle_t h, uint32_t bps);
 
+/**
+ * @brief Hard bitrate cap while this controller's transport runs over a TURN relay
+ *
+ * Hotspot/cellular topologies: the relayed leg is the tightest link, so the top rung
+ * is capped at this while the selected ICE pair is a relay. Composes with the TWCC
+ * ceiling (both only lower), so direct/host paths are never capped.
+ *
+ * @param h   Handle, or NULL (ignored)
+ * @param bps Cap in bps, or 0 to clear it (direct/host/srflx paths)
+ */
+void video_rate_ctrl_set_relay_cap_bps(video_rate_ctrl_handle_t h, uint32_t bps);
+
+/**
+ * @brief Cap the top rung of every controller, whatever the path
+ *
+ * For the application to trade outbound quality for CPU and airtime, e.g. while the
+ * device also decodes and shows the viewer's camera (two-way video). Composes with
+ * the TWCC ceiling and the relay cap (all only lower). Lowering takes effect at once;
+ * clearing lifts the ceiling and the ladder climbs back on evidence.
+ *
+ * @param bps Cap in bps, or 0 to clear it
+ */
+void video_rate_ctrl_set_global_cap_bps(uint32_t bps);
+
+/**
+ * @brief Tell the send-latency signal that the device is CPU-bound
+ *
+ * The send time a real-time transport reports is wall-clock: it includes the time the
+ * sender spent preempted or waiting on locks, not only the network. While the device
+ * also decodes and shows the viewer's camera (two-way video) both cores run at
+ * 75-97%, a 2 KB frame takes 25-60 ms to write over a clean link, and the ladder
+ * read that as congestion and sat at its 12 fps floor. While set, send
+ * latency is judged against twice the frame budget, and for the first 5 s after it is
+ * set (both streams starting) send latency does not step the ladder down at all.
+ * Network signals (TWCC ceiling, relay cap, queue/overflow reports) are unaffected.
+ *
+ * @param cpu_bound true while other work shares the CPU with the senders
+ */
+void video_rate_ctrl_set_cpu_bound(bool cpu_bound);
+
+/**
+ * @brief Report how many encoded frames are waiting in a real-time sender's queue
+ *
+ * Fast backpressure, separate from the ladder: while the count is at or above a small
+ * threshold the encoder skips RAW frames instead of encoding them. A skipped raw frame
+ * costs the stream nothing but one frame interval; an encoded frame dropped at a full
+ * queue breaks the reference chain, and the resync forces a fresh keyframe - which is
+ * itself the slowest frame to send. With two-way video on, 20-33 KB keyframes took
+ * 200-350 ms to write, the 8-deep queue overflowed, and each overflow cost ~8 frames
+ * plus a forced IDR: a half-second freeze every few seconds.
+ * Call after every enqueue and dequeue; report 0 when the queue is drained.
+ *
+ * @param queued Encoded frames currently queued
+ */
+void video_rate_ctrl_report_send_backlog(uint32_t queued);
+
+/**
+ * @brief Mark the selected ICE pair as host-to-host on the LAN. Such a controller
+ * starts at the top rung when enabled (the link budget was sized for it) instead
+ * of mid-ladder, and descends only on evidence. Set before enabling; cleared
+ * (false) for any other path.
+ */
+void video_rate_ctrl_set_lan_path(video_rate_ctrl_handle_t h, bool lan);
+
+/**
+ * @brief A peer left this controller's transport while others stay.
+ *
+ * The send-latency signal is the time to write one frame to EVERY peer, so a rung
+ * that congested with the departed peer in the set (a viewer that vanished mid-
+ * session blocks its sends until ICE notices) says nothing about the peers that
+ * remain. Clears the probe bar and the recovery dwell so the ladder re-probes at
+ * the normal cadence instead of one rung per bar-decay interval. The rung itself
+ * is kept: it climbs back on evidence, it does not jump.
+ *
+ * @param h Handle, or NULL (ignored)
+ */
+void video_rate_ctrl_note_peer_left(video_rate_ctrl_handle_t h);
+
+/**
+ * @brief An extra peer joined an already-streaming controller.
+ *
+ * Records the rung held now so that video_rate_ctrl_note_peer_left() can return to
+ * it directly: that rung was proven on the link that remains, and the dive that
+ * follows a join is the cost of writing every frame to two peers, not of the link.
+ *
+ * @param h Handle, or NULL (ignored)
+ */
+void video_rate_ctrl_note_peer_joined(video_rate_ctrl_handle_t h);
+
+/**
+ * @brief The ladder's top-rung bitrate (the encoder ceiling the controllers share).
+ * @return bps, or 0 before the encoder has been configured
+ */
+uint32_t video_rate_ctrl_max_bitrate_bps(void);
+
 /* ------------------------------------------------------------------------- */
 /* Diagnostics                                                                */
 /* ------------------------------------------------------------------------- */

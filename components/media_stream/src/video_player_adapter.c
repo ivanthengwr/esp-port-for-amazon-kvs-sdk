@@ -171,9 +171,15 @@ typedef struct {
      * start of each 1 s window from the receive callback, then dump the
      * deltas as rx/played fps. */
     uint64_t                     fps_window_start_us;
+    uint64_t                     decode_us_total;      /* decoder time, this window */
+    uint64_t                     render_us_total;      /* colour convert + canvas, this window */
+    uint32_t                     decode_calls;
     uint32_t                     fps_prev_queued;
     uint32_t                     fps_prev_dropped;
     uint32_t                     fps_prev_rendered;
+    uint64_t                     rx_bytes;             /* inbound encoded bytes, this window */
+    uint32_t                     rx_max_bytes;         /* largest inbound frame, this window */
+    uint32_t                     rx_keyframes;         /* inbound IDRs, this window */
 
     bool                         initialized;
     bool                         running;
@@ -316,9 +322,11 @@ static void render_decoded_frame(video_player_context_t *ctx,
     const uint8_t *y = out->outbuf;
     const uint8_t *u = y + (size_t)W * H;
     const uint8_t *v = u + ((size_t)W * H / 4u);
+    int64_t t0 = esp_timer_get_time();
     if (video_render_display_render_i420(ctx->render, y, u, v, W, H, W, W / 2) == ESP_OK) {
         ctx->frames_rendered++;
     }
+    ctx->render_us_total += (uint64_t)(esp_timer_get_time() - t0);
 }
 
 static void decode_task(void *arg)
@@ -367,6 +375,7 @@ static void decode_task(void *arg)
         in.raw_data.buffer = f->data;
         in.raw_data.len    = f->len;
 
+        int64_t t_dec0 = esp_timer_get_time();
         while (in.raw_data.len > 0) {
             out = (esp_h264_dec_out_frame_t){ 0 };
             in.consume = 0;
@@ -413,6 +422,8 @@ static void decode_task(void *arg)
             in.raw_data.buffer += in.consume;
             in.raw_data.len    -= in.consume;
         }
+        ctx->decode_us_total += (uint64_t)(esp_timer_get_time() - t_dec0);
+        ctx->decode_calls++;
         frame_desc_free(f);
     }
 
@@ -520,15 +531,20 @@ esp_err_t video_player_start(video_player_handle_t handle)
      * last task never read, which would end the new task at once. */
     xSemaphoreTake(ctx->task_exited, 0);
     drain_queue(ctx->queue);
-    /* RX video decoder pinned to core 1 — paired with video_encoder. Audio
+    /* RX video decoder pinned to core 1 - paired with video_encoder. Audio
      * path (encoder/decoder/i2s_read/i2s_write) is pinned to core 0, so video
-     * work doesn't preempt audio under bidirectional load. */
-    BaseType_t ok = xTaskCreateWithCaps(
+     * work doesn't preempt audio under bidirectional load.
+     *
+     * It really is pinned now: the unpinned create let it land on
+     * core 0, where at the lowest priority it got 1.8% of a core that runs at
+     * 70-100% with the phone's camera on - a 25 ms decode took 100-400 ms of
+     * wall time and the panel showed 0-7 fps of a 20 fps feed. */
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
         decode_task, "vplayer_dec",
         CONFIG_MEDIA_STREAM_PLAYER_TASK_STACK,
         ctx,
         CONFIG_MEDIA_STREAM_PLAYER_TASK_PRIORITY,
-        &ctx->task, MALLOC_CAP_SPIRAM);
+        &ctx->task, 1, MALLOC_CAP_SPIRAM);
     if (ok != pdPASS) {
         ESP_LOGE(TAG, "xTaskCreateWithCaps failed");
         return ESP_ERR_NO_MEM;
@@ -602,6 +618,16 @@ esp_err_t video_player_play_frame(video_player_handle_t handle, const uint8_t *d
         cache_param_sets(ctx, data, len);
     }
 
+    /* Inbound size per window: decode time grows with bits per frame, so the
+     * phone's real bitrate matters as much as its frame rate. */
+    ctx->rx_bytes += len;
+    if (len > ctx->rx_max_bytes) {
+        ctx->rx_max_bytes = len;
+    }
+    if (key) {
+        ctx->rx_keyframes++;
+    }
+
     if (ctx->wait_for_idr && !key) {
         ctx->frames_dropped++;
         request_keyframe(ctx);
@@ -613,14 +639,18 @@ esp_err_t video_player_play_frame(video_player_handle_t handle, const uint8_t *d
         ctx->wait_for_idr = false;
     }
 
-    /* If the queue is full: keyframes evict existing frames so we re-sync from
-     * a fresh GOP; a dropped non-keyframe orphans the rest of its GOP. */
-    if (uxQueueSpacesAvailable(ctx->queue) == 0) {
-        if (!key) {
-            drop_until_idr(ctx);
-            return ESP_OK;
+    /* A keyframe makes everything queued before it stale: decoding those
+     * frames only adds latency, so jump straight to the new GOP. A non-key
+     * frame that does not fit is dropped, and since Baseline P-frames chain
+     * (gaps_in_frame_num is off), the rest of its GOP is orphaned: wait for
+     * the next IDR rather than fail on a missing reference. */
+    if (key) {
+        if (uxQueueMessagesWaiting(ctx->queue) > 0) {
+            drain_queue(ctx->queue);
         }
-        drain_queue(ctx->queue);
+    } else if (uxQueueSpacesAvailable(ctx->queue) == 0) {
+        drop_until_idr(ctx);
+        return ESP_OK;
     }
 
     const uint32_t prefix_len = prime ? ctx->param_sets_len : 0;
@@ -667,8 +697,26 @@ esp_err_t video_player_play_frame(video_player_handle_t handle, const uint8_t *d
         uint32_t drop_delta   = ctx->frames_dropped  - ctx->fps_prev_dropped;
         uint32_t rx_fps     = (uint32_t)((uint64_t)rx_delta     * 1000000ULL / window_us);
         uint32_t played_fps = (uint32_t)((uint64_t)played_delta * 1000000ULL / window_us);
-        ESP_LOGI(TAG, "fps: rx=%" PRIu32 " played=%" PRIu32 " (window drops=%" PRIu32 ")",
-                 rx_fps, played_fps, drop_delta);
+        uint32_t calls = ctx->decode_calls;
+        uint32_t render_ms = calls ? (uint32_t)(ctx->render_us_total / calls / 1000) : 0;
+        uint32_t dec_ms = calls ? (uint32_t)(ctx->decode_us_total / calls / 1000) : 0;
+        if (dec_ms >= render_ms) {
+            dec_ms -= render_ms;    /* decode_us_total spans the render call too */
+        }
+        ctx->decode_calls = 0;
+        ctx->decode_us_total = 0;
+        ctx->render_us_total = 0;
+        uint32_t rx_kbps = (uint32_t)(ctx->rx_bytes * 8ULL * 1000ULL / window_us);
+        uint32_t rx_avg  = rx_delta ? (uint32_t)(ctx->rx_bytes / rx_delta) : 0;
+        ESP_LOGI(TAG, "fps: rx=%" PRIu32 " played=%" PRIu32 " (window drops=%" PRIu32
+                 ", decode %" PRIu32 " ms + render %" PRIu32 " ms per frame, queued %u)"
+                 " | in %" PRIu32 " kbps, frame avg %" PRIu32 " B max %" PRIu32 " B, idr %" PRIu32,
+                 rx_fps, played_fps, drop_delta, dec_ms, render_ms,
+                 (unsigned)uxQueueMessagesWaiting(ctx->queue),
+                 rx_kbps, rx_avg, ctx->rx_max_bytes, ctx->rx_keyframes);
+        ctx->rx_bytes = 0;
+        ctx->rx_max_bytes = 0;
+        ctx->rx_keyframes = 0;
         ctx->fps_window_start_us = now_us;
         ctx->fps_prev_queued     = ctx->frames_queued;
         ctx->fps_prev_dropped    = ctx->frames_dropped;

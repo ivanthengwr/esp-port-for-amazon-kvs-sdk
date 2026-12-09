@@ -453,6 +453,74 @@ menu "Media Stream Configuration"
                 sequentially on the encoder task and shares one per-frame time
                 budget, so more sinks means less headroom for each.
 
+        config VIDEO_LINK_BASE_KBPS
+            int "Encoder bitrate ceiling at 720p (kbps)"
+            range 256 8000
+            default 1024
+            help
+                Rate-control maximum for a 720p stream, scaled by height for
+                other resolutions (1080p = 1.5x). 1024 is the budget of a
+                contended 2.4 GHz C6 uplink. A LAN deployment that measured
+                its link can raise it: 720p25 with motion needs ~2.5-3 Mbps
+                before macroblocking stops. The TWCC ceiling and the relay
+                cap still only lower it, so a bad link degrades as before.
+
+        config VIDEO_ENC_QP_MIN
+            int "H.264 minimum QP (<= 720p)"
+            range 10 51
+            default 32
+            help
+                Finest quantiser the encoder may use when the bitrate has
+                headroom. Lower is sharper and costs bits. 1080p uses this +3.
+
+        config VIDEO_ENC_QP_MAX
+            int "H.264 maximum QP"
+            range 20 51
+            default 51
+            help
+                Coarsest quantiser under bitrate pressure. 51 lets high-motion
+                frames fit a ~1 Mbps budget at the price of heavy blocking;
+                with a higher VIDEO_LINK_BASE_KBPS, 42-46 keeps motion legible.
+
+        config VIDEO_ENC_GOP
+            int "H.264 keyframe interval (frames)"
+            range 5 120
+            default 15
+            help
+                An IDR every this many frames. Short intervals bound the
+                recovery time after packet loss; long ones avoid the keyframe
+                bursts (the largest frames) that queue up a slow uplink.
+                15 = IDR every 0.6 s at 25 fps.
+
+        config VIDEO_ENC_WIDTH
+            int "Encode width (0 = camera resolution)"
+            range 0 1920
+            default 0
+            help
+                With VIDEO_ENC_HEIGHT, encodes a PPA-scaled copy of each camera
+                frame instead of the frame itself. Both must be multiples of
+                16, and the pair must be an exact 1/16-step scale of a centre
+                crop of the camera frame (the converter logs the crop and the
+                scale it picked). 960x528 is the 3/4 scale of 720p with 8 rows
+                cropped top and bottom. Fewer pixels at the same bitrate is the
+                only way to sharper motion on a link that cannot take more
+                bits; recordings and the live stream share this size.
+
+        config VIDEO_ENC_HEIGHT
+            int "Encode height (0 = camera resolution)"
+            range 0 1080
+            default 0
+
+        config VIDEO_LIVE_FPS_CAP
+            int "Live frame-rate cap (0 = sensor rate)"
+            range 0 60
+            default 0
+            help
+                Caps the rate controller's top rung below the sensor's frame
+                rate. With a fixed bitrate budget, fewer frames means more bits
+                per frame: at 720p on a 1 Mbps link, 15 fps shows markedly less
+                macroblocking in motion than 25 fps, at the same latency.
+
         config VIDEO_RATE_CTRL_FPS_FLOOR
             int "Rate control: lowest frame rate the ladder may schedule"
             range 1 30

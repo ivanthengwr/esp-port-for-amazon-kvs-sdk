@@ -312,6 +312,61 @@ esp_err_t video_capture_get_snapshot_scaled(uint8_t **jpeg_buf, size_t *jpeg_len
                                             uint16_t out_height, uint32_t timeout_ms);
 
 /**
+ * @brief Create the shared JPEG encoder engine now (idempotent)
+ *
+ * Call at boot, while internal RAM is still plentiful; snapshots create the
+ * engine lazily otherwise, which can fail with ESP_ERR_NO_MEM during streaming.
+ *
+ * @return esp_err_t ESP_OK on success, ESP_ERR_NO_MEM when the engine or its
+ *         lock cannot be allocated, ESP_ERR_NOT_SUPPORTED without a hardware
+ *         JPEG encoder
+ */
+esp_err_t video_capture_jpeg_encoder_prepare(void);
+
+/**
+ * @brief Capture a JPEG snapshot, optionally downscaled, and report the encoded size
+ *
+ * Same as video_capture_get_snapshot_scaled(), and additionally returns the
+ * resolution that was actually encoded, which differs from the request when
+ * the downscale was not possible.
+ *
+ * Caller must free the returned buffer with video_capture_snapshot_free().
+ *
+ * @param[out] jpeg_buf     Pointer to store the allocated JPEG buffer
+ * @param[out] jpeg_len     Pointer to store the JPEG data length
+ * @param quality           JPEG quality (1-100, higher is better)
+ * @param out_width         Target width in px, or 0 for native
+ * @param out_height        Target height in px, or 0 for native
+ * @param timeout_ms        Maximum time to wait for a frame in milliseconds
+ * @param[out] jpeg_width   Actual encoded width, or NULL when not needed
+ * @param[out] jpeg_height  Actual encoded height, or NULL when not needed
+ * @return esp_err_t ESP_OK on success, otherwise an error code
+ */
+esp_err_t video_capture_get_snapshot_ex(uint8_t **jpeg_buf, size_t *jpeg_len,
+                                        uint8_t quality, uint16_t out_width,
+                                        uint16_t out_height, uint32_t timeout_ms,
+                                        uint16_t *jpeg_width, uint16_t *jpeg_height);
+
+/**
+ * @brief Hardware-encode an RGB565 buffer to JPEG
+ *
+ * For UI screenshots and other non-camera images. The input is little-endian
+ * RGB565 in LVGL/PPA order. Caller must free the returned buffer with
+ * video_capture_snapshot_free().
+ *
+ * @param rgb565         Pixel data, width * height * 2 bytes
+ * @param width          Image width in px
+ * @param height         Image height in px
+ * @param quality        JPEG quality (1-100, higher is better)
+ * @param[out] jpeg_buf  Pointer to store the allocated JPEG buffer
+ * @param[out] jpeg_len  Pointer to store the JPEG data length
+ * @return esp_err_t ESP_OK on success, ESP_ERR_NOT_SUPPORTED without a
+ *         hardware JPEG encoder, otherwise an error code
+ */
+esp_err_t video_capture_jpeg_encode_rgb565(const uint8_t *rgb565, uint16_t width, uint16_t height,
+                                           uint8_t quality, uint8_t **jpeg_buf, size_t *jpeg_len);
+
+/**
  * @brief Free a JPEG snapshot buffer allocated by video_capture_get_snapshot()
  *
  * @param jpeg_buf Pointer to the JPEG buffer to free

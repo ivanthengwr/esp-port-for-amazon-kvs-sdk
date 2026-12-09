@@ -29,6 +29,7 @@ else()
         "src/MJPEGFrameGrabber.c"
         "src/OpusFrameGrabber.c"
         "src/OpusAudioPlayer.c"
+        "src/audio_out.c"
         "src/resampling.c"
         "src/ringbuf.c"
         "src/video_sink.c"

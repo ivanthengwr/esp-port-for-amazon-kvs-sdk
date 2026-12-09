@@ -7,6 +7,7 @@
 #include "esp_err.h"
 #include "inttypes.h"
 #include <stdint.h>
+#include <stdbool.h>
 
 #pragma once
 
@@ -32,6 +33,16 @@ esp_err_t OpusAudioPlayerDeinit();
  * @return esp_err_t ESP_OK on success, otherwise an error code
  */
 esp_err_t OpusAudioPlayerDecode(uint8_t *data, size_t size);
+
+/**
+ * @brief Whether the peer's voice is on the speaker now, or was a moment ago.
+ *
+ * True from the moment a frame that carries voice is handed to the speaker
+ * until its echo has died away in the room and left the microphone path. The
+ * capture side uses it to keep that echo out of what it sends back.
+ * Always false on a board without a speaker.
+ */
+bool opus_player_far_end_active(void);
 
 /**
  * @brief Audio format that the decoder is currently producing.

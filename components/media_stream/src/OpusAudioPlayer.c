@@ -19,6 +19,7 @@
 #include "esp_audio_dec_default.h"
 #include "esp_audio_dec.h"
 #include "ringbuf.h"
+#include "audio_out.h"
 #include "sdkconfig.h"
 
 /* bsp_selector (which provides bsp/esp-bsp.h) is gated in
@@ -44,12 +45,8 @@ typedef struct {
 
 static write_ctx_t write_ctx;
 static rb_handle_t rb_handle;
-/* Only declared when the BSP advertises a speaker: the P4 playback task and the
- * codec init below are both gated on BSP_CAPS_AUDIO_SPEAKER; boards without one
- * (e.g. P4-EYE) use the no-op playback stub and never touch this handle. */
-#if BSP_CAPS_AUDIO_SPEAKER
-static esp_codec_dev_handle_t spk_codec_dev = NULL;
-#endif
+/* The speaker codec is owned by audio_out (media_stream/src/audio_out.c) so
+ * that UI sounds and TTS can share it with this WebRTC receive path. */
 
 #define OPUS_PLAYER_TASK        (1)
 #define CODEC_SAMPLE_RATE       (16000)
@@ -69,6 +66,17 @@ static esp_codec_dev_handle_t spk_codec_dev = NULL;
 #endif
 
 #include "OpusAudioPlayer.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+
+/* Until when the peer's voice is (or just was) on the speaker; see
+ * opus_player_far_end_active(). Stays 0 on a board with no speaker. */
+static _Atomic int64_t s_far_active_until_us;
+
+bool opus_player_far_end_active(void)
+{
+    return esp_timer_get_time() < atomic_load(&s_far_active_until_us);
+}
 
 /* Cached audio_info that media_playback uses as its input format.
  *
@@ -173,7 +181,7 @@ static int decode_one_frame(uint8_t *data, int size)
     return ret;
 }
 
-/* The P4 playback task feeds decoded PCM to the speaker codec (spk_codec_dev),
+/* The P4 playback task feeds decoded PCM to the shared speaker output (audio_out),
  * which only exists when the BSP advertises a speaker. Some P4 boards have no
  * speaker (e.g. ESP32-P4-EYE: BSP_CAPS_AUDIO_SPEAKER == 0) — there we fall
  * through to the no-op stub below rather than reference an undeclared handle. */
@@ -206,15 +214,251 @@ static void media_playback_task(void *arg)
         }
         phase += frame_samples;
 
-        if (spk_codec_dev) {
-            esp_codec_dev_write(spk_codec_dev, buf, sizeof(buf));
+        if (audio_out_available()) {
+            audio_out_write_pcm(buf, sizeof(buf));
         } else {
-            ESP_LOGW(TAG, "Codec device not initialized");
+            ESP_LOGW(TAG, "Speaker not available");
             vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 }
 #else /* !AUDIO_PLAYER_SINE_TEST */
+/* ---- Playout buffer --------------------------------------------------------
+ *
+ * Received audio is played as it arrives, so whatever is queued ahead of the
+ * speaker is delay on the talk path: decoded PCM waiting in the ring plus what
+ * the codec's I2S DMA still holds (up to 96 ms). Nothing used to bound it. A
+ * burst (packets held behind a lost one, a Wi-Fi stall, a UI sound taking the
+ * speaker) arrives faster than real time, the speaker plays at real time, and
+ * the backlog it left stayed for the rest of the session - up to the 4 s the
+ * ring holds. The rules here:
+ *
+ *  - after the speaker ran dry, wait for `target` ms before starting again, so
+ *    ordinary arrival jitter does not turn into a string of short gaps;
+ *  - `target` follows the path: an underrun soon after another raises it, a
+ *    quiet half minute lowers it (60..200 ms). Only late audio counts. Audio
+ *    that never came (a lost packet) leaves the speaker dry as well, but no
+ *    buffer brings it back, so those underruns leave `target` alone. The two
+ *    are told apart by how much audio has arrived against the clock;
+ *  - more than target + PLAYOUT_TRIM_OVER_MS queued for a while: drop one 20 ms
+ *    frame, a quiet one when there is one;
+ *  - more than target + PLAYOUT_DROP_OVER_MS queued: drop down to target at once;
+ *  - while a clip (UI sound, voice reply) has the speaker, received audio is
+ *    dropped. Written alongside the clip it would take turns with it at the
+ *    codec, garble both, and leave a backlog and a run of false underruns.
+ */
+#define PLAYOUT_FRAME_MS          20
+#define PLAYOUT_BYTES_PER_MS      (CODEC_SAMPLE_RATE / 1000 * CODEC_CHANNELS * (int)sizeof(int16_t))
+#define PLAYOUT_TARGET_MIN_MS     60
+#define PLAYOUT_TARGET_MAX_MS     200
+#define PLAYOUT_TARGET_STEP_MS    20
+#define PLAYOUT_RAISE_WINDOW_US   (10 * 1000000LL)   /* two underruns this close: raise target */
+#define PLAYOUT_LOWER_AFTER_US    (30 * 1000000LL)   /* this long without one: lower it */
+#define PLAYOUT_IDLE_US           (1000000LL)        /* a gap this long is a pause, not jitter */
+#define PLAYOUT_LOST_US           (15 * 1000LL)      /* this much less audio than the clock: it was lost */
+#define PLAYOUT_SKEW_US_PER_FRAME 4                  /* 200 ppm of sender clock the reference forgives */
+#define PLAYOUT_TRIM_OVER_MS      40
+#define PLAYOUT_TRIM_HOLD_US      (400 * 1000LL)     /* over the trim mark this long before a drop */
+#define PLAYOUT_TRIM_FORCE_US     (2000 * 1000LL)    /* then drop a frame even if it is not quiet */
+#define PLAYOUT_TRIM_QUIET_LEVEL  200                /* mean |sample| of a frame nobody misses */
+#define PLAYOUT_DROP_OVER_MS      180
+
+/* The peer's voice on the speaker reaches the microphone again (there is no
+ * echo canceller on this path), so the capture side lowers the microphone
+ * while it plays; see opus_player_far_end_active(). A frame counts as voice
+ * when it stands clear of the noise floor tracked across frames. The flag
+ * outlasts the frame by FAR_HANG_US: the room's reverberation plus the time
+ * the echo spends in the microphone path before it is encoded. */
+#define FAR_MIN_LEVEL             120                /* mean |sample|, about -48 dBFS */
+#define FAR_FLOOR_FACTOR          3                  /* voice = this many times the floor */
+#define FAR_FLOOR_MAX             1000
+#define FAR_HANG_US               (250 * 1000LL)
+
+typedef struct {
+    int64_t  play_head_us;       /* when everything written so far has left the speaker */
+    int64_t  last_write_us;
+    int64_t  last_underrun_us;
+    int64_t  last_adapt_us;
+    int64_t  over_since_us;      /* backlog above the trim mark since (0 = it is not) */
+    int64_t  run_t0_us;          /* this stretch of audio began */
+    int64_t  run_recv_us;        /* audio taken from the ring since then */
+    int64_t  lead_ref_us;        /* most that audio received has led the clock (INT64_MIN = unset) */
+    int      target_ms;
+    uint32_t far_floor;
+    /* 5 s statistics */
+    int64_t  stats_since_us;
+    uint32_t frames, underruns, lost, trimmed, dropped_ms, clip_ms, far_frames;
+    uint32_t backlog_sum_ms, backlog_max_ms;
+    uint32_t far_level_sum, far_level_max;
+} playout_t;
+
+static playout_t s_po = { .target_ms = PLAYOUT_TARGET_MIN_MS, .far_floor = FAR_MIN_LEVEL, .lead_ref_us = INT64_MIN };
+
+/* How far the audio received in this stretch leads the clock. It moves with
+ * arrival jitter and comes back; audio that was lost takes it down for good. */
+static int64_t playout_lead_us(int64_t now)
+{
+    return s_po.run_recv_us + (int64_t)(rb_filled(rb_handle) / PLAYOUT_BYTES_PER_MS) * 1000 - (now - s_po.run_t0_us);
+}
+
+static uint32_t pcm_level(const int16_t *pcm, int samples)
+{
+    uint32_t sum = 0;
+    for (int i = 0; i < samples; i++) {
+        sum += (uint32_t)abs(pcm[i]);
+    }
+    return samples > 0 ? sum / (uint32_t)samples : 0;
+}
+
+static void playout_log_stats(int64_t now)
+{
+    if (now - s_po.stats_since_us < 5000000) {
+        return;
+    }
+    if (s_po.frames > 0 || s_po.dropped_ms > 0 || s_po.clip_ms > 0) {
+        ESP_LOGI(TAG, "Playout: %" PRIu32 " frames in %lldms | backlog avg=%" PRIu32 "ms max=%" PRIu32 "ms target=%dms | "
+                 "underruns=%" PRIu32 " (%" PRIu32 " lost audio) trimmed=%" PRIu32 " dropped=%" PRIu32 "ms held for clips=%" PRIu32 "ms | far level avg=%" PRIu32 " max=%" PRIu32
+                 " floor=%" PRIu32 " voice=%" PRIu32 "%%",
+                 s_po.frames, (long long)((now - s_po.stats_since_us) / 1000),
+                 s_po.frames ? s_po.backlog_sum_ms / s_po.frames : 0, s_po.backlog_max_ms, s_po.target_ms,
+                 s_po.underruns, s_po.lost, s_po.trimmed, s_po.dropped_ms, s_po.clip_ms,
+                 s_po.frames ? s_po.far_level_sum / s_po.frames : 0, s_po.far_level_max, s_po.far_floor,
+                 s_po.frames ? s_po.far_frames * 100 / s_po.frames : 0);
+    }
+    s_po.stats_since_us = now;
+    s_po.frames = s_po.underruns = s_po.lost = s_po.trimmed = s_po.dropped_ms = s_po.clip_ms = s_po.far_frames = 0;
+    s_po.backlog_sum_ms = s_po.backlog_max_ms = 0;
+    s_po.far_level_sum = s_po.far_level_max = 0;
+}
+
+/* Decide what happens to the 20 ms frame just taken from the ring.
+ * @return true to play it, false when it was dropped to shorten the backlog. */
+static bool playout_admit(const int16_t *pcm, int bytes)
+{
+    int64_t now = esp_timer_get_time();
+    const int frame_ms = bytes / PLAYOUT_BYTES_PER_MS;
+    const uint32_t level = pcm_level(pcm, bytes / (int)sizeof(int16_t));
+
+    playout_log_stats(now);
+
+    if (audio_out_clip_active()) {
+        /* The clip has the speaker. What comes after it starts as a new stretch
+         * (cushion first, no underrun counted for the gap). */
+        s_po.clip_ms += (uint32_t)frame_ms;
+        s_po.last_write_us = 0;
+        s_po.over_since_us = 0;
+        return false;
+    }
+
+    if (s_po.play_head_us <= now) {
+        /* The speaker ran dry. After a pause this is just the start of the next
+         * stretch of audio; in the middle of one it is arrival jitter. */
+        bool midstream = s_po.last_write_us != 0 && now - s_po.last_write_us < PLAYOUT_IDLE_US;
+        if (!midstream) {
+            s_po.run_t0_us = now;
+            s_po.run_recv_us = 0;
+            s_po.lead_ref_us = INT64_MIN;
+        }
+        s_po.run_recv_us += (int64_t)frame_ms * 1000;
+        for (int waited = 0;
+             waited < s_po.target_ms && frame_ms + (int)(rb_filled(rb_handle) / PLAYOUT_BYTES_PER_MS) < s_po.target_ms;
+             waited += 10) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        now = esp_timer_get_time();
+        int64_t lead = playout_lead_us(now);
+        if (midstream) {
+            bool lost = s_po.lead_ref_us != INT64_MIN && lead < s_po.lead_ref_us - PLAYOUT_LOST_US;
+            s_po.underruns++;
+            if (lost) {
+                s_po.lost++;
+            } else {
+                if (now - s_po.last_underrun_us < PLAYOUT_RAISE_WINDOW_US && s_po.target_ms < PLAYOUT_TARGET_MAX_MS) {
+                    s_po.target_ms += PLAYOUT_TARGET_STEP_MS;
+                }
+                s_po.last_underrun_us = now;
+                s_po.last_adapt_us = now;
+            }
+        }
+        s_po.lead_ref_us = lead;
+        s_po.play_head_us = now;
+        s_po.over_since_us = 0;
+    } else {
+        s_po.run_recv_us += (int64_t)frame_ms * 1000;
+        int64_t lead = playout_lead_us(now);
+        if (s_po.lead_ref_us == INT64_MIN || lead > s_po.lead_ref_us - PLAYOUT_SKEW_US_PER_FRAME) {
+            s_po.lead_ref_us = lead;
+        } else {
+            s_po.lead_ref_us -= PLAYOUT_SKEW_US_PER_FRAME;
+        }
+    }
+    if (s_po.target_ms > PLAYOUT_TARGET_MIN_MS && now - s_po.last_underrun_us > PLAYOUT_LOWER_AFTER_US &&
+        now - s_po.last_adapt_us > PLAYOUT_LOWER_AFTER_US) {
+        s_po.target_ms -= PLAYOUT_TARGET_STEP_MS;
+        s_po.last_adapt_us = now;
+    }
+
+    int backlog_ms = (int)((s_po.play_head_us - now) / 1000) + frame_ms + (int)(rb_filled(rb_handle) / PLAYOUT_BYTES_PER_MS);
+
+    if (backlog_ms > s_po.target_ms + PLAYOUT_DROP_OVER_MS) {
+        /* Far behind: this frame and as much of the ring as it takes go. */
+        int drop_ms = backlog_ms - s_po.target_ms;
+        int dropped = frame_ms;
+        while (dropped < drop_ms && rb_filled(rb_handle) >= PLAYOUT_FRAME_MS * PLAYOUT_BYTES_PER_MS) {
+            int n = rb_read(rb_handle, NULL, PLAYOUT_FRAME_MS * PLAYOUT_BYTES_PER_MS, 0);
+            if (n <= 0) {
+                break;
+            }
+            dropped += n / PLAYOUT_BYTES_PER_MS;
+            s_po.run_recv_us += (int64_t)(n / PLAYOUT_BYTES_PER_MS) * 1000;
+        }
+        s_po.dropped_ms += dropped;
+        s_po.over_since_us = 0;
+        return false;
+    }
+    if (backlog_ms > s_po.target_ms + PLAYOUT_TRIM_OVER_MS) {
+        if (s_po.over_since_us == 0) {
+            s_po.over_since_us = now;
+        } else if (now - s_po.over_since_us > PLAYOUT_TRIM_HOLD_US &&
+                   (level < PLAYOUT_TRIM_QUIET_LEVEL || now - s_po.over_since_us > PLAYOUT_TRIM_FORCE_US)) {
+            s_po.trimmed++;
+            s_po.dropped_ms += frame_ms;
+            s_po.over_since_us = now;   /* the next one no sooner than the hold time */
+            return false;
+        }
+    } else {
+        s_po.over_since_us = 0;
+    }
+
+    /* Peer voice for the microphone's echo gate. */
+    if (level < s_po.far_floor) {
+        s_po.far_floor = level;
+    } else if (s_po.far_floor < FAR_FLOOR_MAX) {
+        s_po.far_floor += (s_po.far_floor >> 9) + 1;
+    }
+    uint32_t voice_level = s_po.far_floor * FAR_FLOOR_FACTOR;
+    if (voice_level < FAR_MIN_LEVEL) {
+        voice_level = FAR_MIN_LEVEL;
+    }
+    if (level > voice_level) {
+        atomic_store(&s_far_active_until_us, s_po.play_head_us + (int64_t)frame_ms * 1000 + FAR_HANG_US);
+        s_po.far_frames++;
+    }
+
+    s_po.frames++;
+    s_po.backlog_sum_ms += (uint32_t)backlog_ms;
+    if ((uint32_t)backlog_ms > s_po.backlog_max_ms) {
+        s_po.backlog_max_ms = (uint32_t)backlog_ms;
+    }
+    s_po.far_level_sum += level;
+    if (level > s_po.far_level_max) {
+        s_po.far_level_max = level;
+    }
+    s_po.play_head_us += (int64_t)frame_ms * 1000;
+    s_po.last_write_us = now;
+    return true;
+}
+
 /* media_playback_task — was i2s_write_task. Pulls decoded PCM out of
  * the ringbuf (written by opus_player_task) and feeds the speaker codec.
  *
@@ -269,7 +513,7 @@ static void media_playback_task(void *arg)
         if (bytes_read <= 0) {
             continue;
         }
-        if (!spk_codec_dev) {
+        if (!audio_out_available()) {
             /* No speaker subboard on this board — drain RX audio quietly.
              * Warn once instead of per-frame (every incoming Opus frame hits
              * this on speaker-less boards like the production P4-EYE). */
@@ -283,7 +527,10 @@ static void media_playback_task(void *arg)
 
         /* Fast path: decoder output already matches codec target. */
         if (cached.sample_rate == CODEC_SAMPLE_RATE && cached.channels == CODEC_CHANNELS) {
-            esp_err_t ret = esp_codec_dev_write(spk_codec_dev, in_buf, bytes_read);
+            if (!playout_admit(in_buf, bytes_read)) {
+                continue;   /* dropped to shorten the backlog */
+            }
+            esp_err_t ret = audio_out_write_pcm(in_buf, bytes_read);
             if (ret != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to write to codec: %s", esp_err_to_name(ret));
             }
@@ -311,7 +558,7 @@ static void media_playback_task(void *arg)
         }
 
         const size_t bytes_to_write = (size_t)outnum * sizeof(int16_t);
-        esp_err_t ret = esp_codec_dev_write(spk_codec_dev, out_buf, bytes_to_write);
+        esp_err_t ret = audio_out_write_pcm(out_buf, bytes_to_write);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to write to codec: %s", esp_err_to_name(ret));
         }
@@ -476,42 +723,10 @@ static esp_err_t opus_audio_player_init_locked(void)
 #endif
 
 #if BSP_CAPS_AUDIO_SPEAKER
-    if (spk_codec_dev == NULL) {
-        /* bsp_audio_codec_speaker_init() runs bsp_i2c_init() internally (idempotent
-         * across the BSP); media_stream_init() also brings the bus up once before
-         * we get here. No extra I2C wrapper needed. */
-        spk_codec_dev = bsp_audio_codec_speaker_init();
-        if (spk_codec_dev == NULL) {
-            ESP_LOGE(TAG, "Failed to initialize speaker codec");
-            return ESP_FAIL;
-        } else {
-            /* Duplex I2S on EV-board: mic + speaker share the same I2S
-             * channel via the ES8311 codec. Both sides must agree on
-             * slot config — opening the speaker as stereo (channel=2,
-             * default channel_mask=BOTH) flips the underlying I2S slot
-             * back to STEREO after the mic's MONO init, doubling the
-             * sample rate the mic reads -> Opus encoder ships frames
-             * faster than wall -> phone hears stretched audio.
-             *
-             * Match the mic: channel=1 mono with explicit channel_mask
-             * for slot 0 (LEFT). Decoder still produces stereo output
-             * when the peer sends 2ch Opus; the I2S writer downmixes
-             * to one slot at the codec layer. */
-            esp_codec_dev_sample_info_t fs = {
-                .sample_rate = 16000,
-                .channel = 1,
-                .bits_per_sample = 16,
-                .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0),
-            };
-            esp_err_t ret = esp_codec_dev_open(spk_codec_dev, &fs);
-            if (ret != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to open codec device: %s", esp_err_to_name(ret));
-                return ESP_FAIL;
-            }
-            /* Volume and mute must be set AFTER open — the codec driver
-             * enables PA and unmutes during open/enable sequence. */
-            esp_codec_dev_set_out_vol(spk_codec_dev, 90);
-        }
+    /* Shared speaker output. Failure is not fatal for the player: received
+     * audio is then decoded and discarded (see media_playback_task). */
+    if (audio_out_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Speaker output unavailable; received audio will be discarded");
     }
 #endif
 
@@ -553,8 +768,9 @@ static esp_err_t opus_audio_player_init_locked(void)
     }
 
     /* the task never exits, so do not bother to free the buffers */
-    TaskHandle_t opus_task_handle = xTaskCreateStatic(opus_player_task, "opus_player", OPUS_TASK_STACK_SIZE,
-                                                     NULL, OPUS_TASK_PRIO, task_stack, task_buffer);
+    /* Core 0 with the rest of the audio path (see OpusFrameGrabber.c). */
+    TaskHandle_t opus_task_handle = xTaskCreateStaticPinnedToCore(opus_player_task, "opus_player", OPUS_TASK_STACK_SIZE,
+                                                                 NULL, OPUS_TASK_PRIO, task_stack, task_buffer, 0);
     if (opus_task_handle == NULL) {
         ESP_LOGE(TAG, "failed to create opus player task!");
         heap_caps_free(task_buffer);
@@ -594,8 +810,8 @@ static esp_err_t opus_audio_player_init_locked(void)
     }
 
     /* the task never exits, so do not bother to free the buffers */
-    TaskHandle_t media_playback_task_handle = xTaskCreateStatic(media_playback_task, "media_playback", MEDIA_PLAYBACK_TASK_STACK_SIZE,
-                                                     NULL, MEDIA_PLAYBACK_TASK_PRIO, media_playback_task_stack, media_playback_task_buffer);
+    TaskHandle_t media_playback_task_handle = xTaskCreateStaticPinnedToCore(media_playback_task, "media_playback", MEDIA_PLAYBACK_TASK_STACK_SIZE,
+                                                                           NULL, MEDIA_PLAYBACK_TASK_PRIO, media_playback_task_stack, media_playback_task_buffer, 0);
     if (media_playback_task_handle == NULL) {
         ESP_LOGE(TAG, "failed to create media_playback task!");
     }

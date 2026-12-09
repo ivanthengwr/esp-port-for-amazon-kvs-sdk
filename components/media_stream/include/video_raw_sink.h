@@ -137,7 +137,11 @@ typedef struct {
     video_raw_sink_fn_t on_frame;
     uint32_t            task_stack; /* Push mode only; 0 for the default */
     uint8_t             task_prio;  /* Push mode only; 0 for the default */
-    uint8_t             task_core;  /* Push mode only; VIDEO_RAW_SINK_CORE_ANY or VIDEO_RAW_SINK_CORE(n) */
+    /* Push mode only; VIDEO_RAW_SINK_CORE_ANY or VIDEO_RAW_SINK_CORE(n). An inference
+     * sink belongs on core 1: the audio path is pinned to core 0 and a model that
+     * lands there with it starves everything below its priority (console, data
+     * channel worker, idle task) for as long as a stream runs. */
+    uint8_t             task_core;
 
     /* Backpressure. All per sink - nothing here is shared with any other sink.
      *
