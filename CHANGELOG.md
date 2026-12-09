@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Shared speaker output (`audio_out`)** — one owner for the codec speaker
+  path: the Opus player, tone and clip playback go through it, with a volume
+  control. See `include/audio_out.h`.
+- **Snapshot helpers** — `video_capture_get_snapshot_ex()` downscales on the P4
+  (PPA on rev >= 3, esp_image_effects before that), only by whole sixteenths, and
+  reports the JPEG dimensions; `video_capture_jpeg_encode_rgb565()` encodes an
+  RGB565 canvas; `video_capture_jpeg_encoder_prepare()` keeps one hardware JPEG
+  encoder open across snapshots.
+- **Inbound video canvas host** — the app owns the canvas the video player draws
+  into (`include/video_render_host.h`); the player survives lossy links.
+- **Per-session playback and frame tap** (`include/kvs_media_ext.h`) —
+  `kvs_media_set_frame_sink()` taps every encoded frame on its way to WebRTC
+  (for a recorder); `kvs_media_session_set_playback()` and
+  `kvs_media_session_write_frame()` let the app write recorded frames to one
+  viewer while the live fan-out skips it. A `rec-playback` data channel marks a
+  session playback-only; playback sessions get a receiver buffer (playout delay
+  by ICE path) and paced packets, both reverted on return to live.
+- **Global data-channel callbacks** — `app_webrtc_set_data_channel_callbacks()`;
+  remote channel opens are logged and reported to the app.
+- **Relay bitrate cap** — an optional ceiling on the rate ladder while the
+  selected ICE pair is a TURN relay (`CONFIG_KVS_WEBRTC_RELAY_BITRATE_CAP_KBPS`,
+  0 = off by default; `video_rate_ctrl_set_relay_cap_bps()`); composes with the
+  TWCC ceiling, so direct paths are never capped.
+- **Idle signaling refresh** — the signaling client is recreated every 5 min
+  while no viewer streams, ahead of the KVS master "zombie WebSocket" staleness.
+- **SDK patches 0011 and 0012** — SCTP path MTU under the DTLS record limit;
+  RTP playout-delay header extension and per-transceiver packet pacing.
+- **SDK patches 0013 to 0016** — short backoff when the transmit queue is full;
+  build-time override of the ICE disconnection grace period (8 s here); the
+  signaling state machine yields on a step that does not advance; a separate
+  jitter-buffer latency for audio transceivers (60 ms here, so a lost Opus
+  packet no longer holds received audio back for 2 s).
+- **Bounded playout buffer for received audio** — the speaker path keeps a
+  60..200 ms cushion that follows the link, drops a backlog instead of playing
+  it late, and yields to clips played through `audio_out`
+  (`audio_out_clip_active()`). One `Playout:` statistics line per 5 s.
+- **Microphone echo gate and gain** — the microphone is turned down 30 dB while
+  the peer's voice is on the speaker (`opus_frame_grabber_set_echo_gate()`),
+  and a digital gain with a soft limit is applied before the encoder
+  (`opus_frame_grabber_set_mic_gain_db()`, 12 dB by default). One `Mic level:`
+  line per 5 s.
+- **Local copy of `esp_h264` 1.4.1** (`components/esp_h264`) — hardware encoder
+  rate control with an I-frame budget and P-frame overshoot handling, and the
+  tinyh264 decoder's buffers placed in SIMD-capable memory on the P4. See
+  `components/esp_h264/README-LOCAL.md`.
+- **Receiver-report rate ladder** — the rate controller also follows the
+  viewer's reported loss and round-trip time, starts LAN sessions at the top
+  rung, and raises the live playout-delay ceiling with the sustained round-trip.
+- **`slave_flasher`: optional erase of the co-processor's otadata**, so a freshly
+  written image is the one that boots.
+
 ### Changed
 
 - SNTP time sync moved from `esp_webrtc_utils` to the examples' `app_common`, as
@@ -22,6 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces `esp_webrtc_time_register_bridge_cmd_handlers()` and the `GET_TIME` request
   inside time sync. No example calls it; `streaming_only` shows where to.
 - `app_time` drops the code for IDF older than 5.0. The minimum supported IDF is 5.3.
+
+### Fixed
+
+- Opus encoder: DTX off, in-band FEC on, floor 24 kbps. DTX made speech cut in
+  and out after silence; FEC honours the `useinbandfec=1` already in the SDP.
 
 ## [1.0.0-rc1] - 2026-11-23
 

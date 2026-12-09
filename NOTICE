@@ -27,6 +27,17 @@ LICENSE file inside each submodule for the full text.
                                       (BSD-3-Clause)
     components/esp_usrsctp/usrsctp/
 
+This product also carries a local copy of an Espressif component, with its
+own LICENSE file:
+
+  espressif/esp_h264 1.4.1            (Apache-2.0; includes prebuilt
+                                       libtinyh264 decoder libraries)
+    components/esp_h264/
+    Source: https://github.com/espressif/esp-h264-component (esp_h264/,
+    commit afff884). The openh264-based software encoder is removed and the
+    hardware rate control and decoder memory placement are changed; see
+    components/esp_h264/README-LOCAL.md.
+
 The component manifests under components/*/idf_component.yml may also pull in
 additional Espressif components from the ESP Component Registry
 (https://components.espressif.com); each registry component carries its own
