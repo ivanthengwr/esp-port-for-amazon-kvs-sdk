@@ -1,2 +1,8 @@
 # libwebsockets signaling instead of esp_websocket_client, so the lws component is compiled and linked.
 CONFIG_USE_ESP_WEBSOCKET_CLIENT=n
+
+# The ws-off image with every default feature no longer fits the 3.125 MB OTA slots of
+# partitions.8mb.csv (0x322760 bytes on IDF 5.5, 0x2760 over). WARN as the default, and
+# with it the maximum, log level keeps the INFO strings out of the image. ESP_LOGI
+# arguments are still parsed, so this combo compiles and type-checks the same code.
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y

@@ -55,6 +55,7 @@ the Kconfig default addresses and pins.
 | `CONFIG_SLAVE_FLASHER_IMAGE_SOURCE`       | SPIFFS | Image source: `slave` SPIFFS partition or embedded in the app |
 | `CONFIG_SLAVE_FLASHER_IMAGE_DIR`          | `target-firmware` | Image directory for both sources |
 | `CONFIG_SLAVE_UART_RX_PIN` / `_TX_PIN`    | 22 / 21 | Host UART pins to the target |
+| `CONFIG_SLAVE_OTADATA_ADDRESS`            | `0xD000` | Slave otadata partition; erased when not already blank so the target boots `ota_0` (the slot the MD5 check covers). `0` skips. |
 | `CONFIG_SLAVE_GPIO0_TRIGGER_PIN`          | 20    | Drives the target BOOT pin into download mode |
 | `CONFIG_SLAVE_CONSOLE_ENABLE`             | `y` if the flasher is on | Forward the target's UART output to the host log behind `[SLAVE]`, and register `write_slave` |
 

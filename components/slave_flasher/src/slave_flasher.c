@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <string.h>
+#include <inttypes.h>
 #include "esp_loader.h"
 #include "esp32_port.h"
 #include "slave_flasher.h"
@@ -169,6 +171,57 @@ static esp_err_t check_and_flash_image(image_src_t *src, uint32_t addr)
     return image_flash(src, addr);
 }
 
+/* MD5 of an erased 8 KiB otadata partition (0x2000 bytes of 0xFF). */
+#define OTADATA_SIZE        0x2000
+#define OTADATA_ERASED_MD5  "84d04c9d6cc8ef35bf825d51a5277699"
+
+/* Make sure the slave actually boots the image we just verified at
+ * APPLICATION_ADDRESS (ota_0). The staged partition table carries an otadata
+ * partition, and anything that OTA'd the co-processor after we flashed it
+ * (e.g. an esp_hosted "coprocessor OTA" test image) leaves otadata pointing at
+ * ota_1. check_and_flash_image() only looks at ota_0, sees our image
+ * unchanged, and happily skips while the C6 keeps booting the other slot.
+ * Erasing otadata makes the IDF bootloader fall back to ota_0. Idempotent:
+ * an already-erased otadata is left alone. */
+static esp_err_t reset_slave_otadata(uint32_t addr)
+{
+    if (esp_loader_flash_verify_known_md5(addr, OTADATA_SIZE,
+                                          (const uint8_t *)OTADATA_ERASED_MD5) == ESP_LOADER_SUCCESS) {
+        ESP_LOGI(TAG, "otadata @0x%" PRIx32 " already erased, slave boots ota_0", addr);
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "otadata @0x%" PRIx32 " is not erased (slave may boot ota_1), resetting", addr);
+
+    /* flash_start erases the region; write 0xFF so the content is defined on
+     * every ROM/stub variant rather than relying on the erase-only path. */
+    esp_loader_error_t err = esp_loader_flash_start(addr, OTADATA_SIZE, 1024);
+    if (err != ESP_LOADER_SUCCESS) {
+        ESP_LOGE(TAG, "Failed to start otadata erase: %d", err);
+        return ESP_FAIL;
+    }
+    uint8_t *ff = heap_caps_malloc(1024, MALLOC_CAP_SPIRAM);
+    if (!ff) {
+        return ESP_ERR_NO_MEM;
+    }
+    memset(ff, 0xFF, 1024);
+    for (size_t off = 0; off < OTADATA_SIZE; off += 1024) {
+        err = esp_loader_flash_write(ff, 1024);
+        if (err != ESP_LOADER_SUCCESS) {
+            ESP_LOGE(TAG, "Failed to write otadata chunk: %d", err);
+            free(ff);
+            return ESP_FAIL;
+        }
+    }
+    free(ff);
+    if (esp_loader_flash_verify_known_md5(addr, OTADATA_SIZE,
+                                          (const uint8_t *)OTADATA_ERASED_MD5) != ESP_LOADER_SUCCESS) {
+        ESP_LOGE(TAG, "otadata still not erased after rewrite");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "otadata reset, slave will boot ota_0");
+    return ESP_OK;
+}
+
 #if CONFIG_SLAVE_FLASHER_IMAGE_EMBEDDED
 #define EMBEDDED_IMAGE(sym) \
     extern const uint8_t _binary_##sym##_start[] asm("_binary_" #sym "_start"); \
@@ -332,6 +385,14 @@ esp_err_t flash_slave()
                 return ret;
             }
         }
+
+#if CONFIG_SLAVE_OTADATA_ADDRESS
+        ret = reset_slave_otadata(CONFIG_SLAVE_OTADATA_ADDRESS);
+        if (ret != ESP_OK) {
+            release_loader();
+            return ret;
+        }
+#endif
         ESP_LOGI(TAG, "Done!");
         esp_loader_reset_target();
 

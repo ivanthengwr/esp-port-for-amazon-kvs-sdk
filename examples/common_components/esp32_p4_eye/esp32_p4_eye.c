@@ -477,7 +477,9 @@ esp_err_t bsp_sdcard_mount(void)
 #else
         .format_if_mount_failed = false,
 #endif
-        .max_files = 5,
+        /* A recording keeps 6 files open (video/audio segment + index, storyboard
+         * container + index) while a viewer may be fetching another file. */
+        .max_files = 12,
         .allocation_unit_size = 64 * 1024
     };
 

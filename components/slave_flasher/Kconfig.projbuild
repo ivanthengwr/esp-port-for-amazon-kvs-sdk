@@ -56,6 +56,18 @@ menu "Slave Flasher Configuration"
             Default is 0x20000 (131072 decimal). The C5 and C6 builds of network_adapter,
             signaling_only and the RainMaker split cameras all put their first app here.
 
+    config SLAVE_OTADATA_ADDRESS
+        hex "otadata Partition Address (0 to skip)"
+        default 0xD000
+        depends on SLAVE_FLASHER_ENABLE
+        help
+            Flash address of the slave's otadata partition. After verifying
+            app.bin at the application address (ota_0), the flasher erases
+            this 8 KiB partition if it is not already erased, so the slave's
+            bootloader boots ota_0 even if something OTA'd the co-processor
+            into ota_1 since (the MD5 check only covers ota_0). Set to 0 for
+            a slave partition table without otadata.
+
     config SLAVE_UART_RX_PIN
         int "UART RX Pin"
         default 22
