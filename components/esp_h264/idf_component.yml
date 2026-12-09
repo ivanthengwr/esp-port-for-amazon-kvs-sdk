@@ -1,0 +1,20 @@
+version: "1.4.1"
+description: Espressif H264 encoder and decoder
+
+url: https://github.com/espressif/esp-h264-component
+documentation: https://github.com/espressif/esp-h264-component/blob/master/esp_h264/README.md
+issues: https://github.com/espressif/esp-h264-component/issues
+dependencies:
+  idf : ">=4.4"
+
+targets:
+  - esp32s3
+  - esp32s31
+  - esp32p4
+
+tags:
+  - h264
+  - video
+  - encoder
+  - decoder
+  - multimedia
