@@ -1,0 +1,62 @@
+From 6431eff3c939e42c2be9d20aaeb6f5d30211a15c Mon Sep 17 00:00:00 2001
+From: Ivan Theng <88478793+ivanthengwr@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:08:39 +0800
+Subject: [PATCH 16/16] PeerConnection: separate jitter buffer latency for audio
+ transceivers
+
+The jitter buffer holds a frame that sits behind a missing packet until a newer
+packet is maxLatency ahead of it. Every transceiver gets
+DEFAULT_JITTER_BUFFER_MAX_LATENCY (2 s), which suits video: a NACK can still
+bring the packet back. Nothing retransmits audio, so for an Opus transceiver the
+wait buys reordering tolerance only, and each lost packet holds the received
+audio back for 2 s and then hands 2 s of it to the application in one burst.
+
+Give audio transceivers their own DEFAULT_AUDIO_JITTER_BUFFER_MAX_LATENCY. It
+defaults to the video value, so nothing changes unless a port sets it.
+---
+ .../amazonaws/kinesis/video/webrtcclient/Include.h    | 11 +++++++++++
+ src/source/PeerConnection/PeerConnection.c            |  6 ++++--
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/src/include/com/amazonaws/kinesis/video/webrtcclient/Include.h b/src/include/com/amazonaws/kinesis/video/webrtcclient/Include.h
+index 219d1d1989..3c7ada1c4b 100644
+--- a/src/include/com/amazonaws/kinesis/video/webrtcclient/Include.h
++++ b/src/include/com/amazonaws/kinesis/video/webrtcclient/Include.h
+@@ -923,6 +923,17 @@ extern "C" {
+  * Default jitter buffer tolerated latency, frame will be dropped if it is out of window
+  */
+ #define DEFAULT_JITTER_BUFFER_MAX_LATENCY (2000L * HUNDREDS_OF_NANOS_IN_A_MILLISECOND)
++
++/**
++ * Jitter buffer tolerated latency of an audio transceiver. A frame behind a missing packet is held
++ * until a newer packet is this far ahead of it, and nothing asks for an audio packet again, so
++ * the wait only pays for reordering: with the video default every lost audio packet holds the
++ * received audio back for 2 seconds and then delivers it in one burst. Overridable at build time;
++ * the default keeps the behaviour of DEFAULT_JITTER_BUFFER_MAX_LATENCY.
++ */
++#ifndef DEFAULT_AUDIO_JITTER_BUFFER_MAX_LATENCY
++#define DEFAULT_AUDIO_JITTER_BUFFER_MAX_LATENCY DEFAULT_JITTER_BUFFER_MAX_LATENCY
++#endif
+ /*!@} */
+ 
+ /**
+diff --git a/src/source/PeerConnection/PeerConnection.c b/src/source/PeerConnection/PeerConnection.c
+index b063d52dd8..cc9f9fc5f9 100644
+--- a/src/source/PeerConnection/PeerConnection.c
++++ b/src/source/PeerConnection/PeerConnection.c
+@@ -1960,8 +1960,10 @@ STATUS addTransceiver(PRtcPeerConnection pPeerConnection, PRtcMediaStreamTrack p
+     // TODO: Add ssrc duplicate detection here not only relying on RAND()
+     CHK_STATUS(createKvsRtpTransceiver(direction, pKvsPeerConnection, ssrc, rtxSsrc, pRtcMediaStreamTrack, NULL, pRtcMediaStreamTrack->codec,
+                                        &pKvsRtpTransceiver));
+-    CHK_STATUS(createJitterBuffer(onFrameReadyFunc, onFrameDroppedFunc, depayFunc, DEFAULT_JITTER_BUFFER_MAX_LATENCY, clockRate,
+-                                  (UINT64) pKvsRtpTransceiver, &pJitterBuffer));
++    CHK_STATUS(createJitterBuffer(onFrameReadyFunc, onFrameDroppedFunc, depayFunc,
++                                  pRtcMediaStreamTrack->kind == MEDIA_STREAM_TRACK_KIND_AUDIO ? DEFAULT_AUDIO_JITTER_BUFFER_MAX_LATENCY
++                                                                                              : DEFAULT_JITTER_BUFFER_MAX_LATENCY,
++                                  clockRate, (UINT64) pKvsRtpTransceiver, &pJitterBuffer));
+     CHK_STATUS(kvsRtpTransceiverSetJitterBuffer(pKvsRtpTransceiver, pJitterBuffer));
+ 
+     // after pKvsRtpTransceiver is successfully created, jitterBuffer will be freed by pKvsRtpTransceiver.
+-- 
+2.52.0
+

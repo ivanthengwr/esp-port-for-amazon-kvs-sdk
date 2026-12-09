@@ -1,0 +1,38 @@
+From 7c971228ca67f3bdab12e94bb2e93dce68357bc2 Mon Sep 17 00:00:00 2001
+From: Ivan Theng <88478793+ivanthengwr@users.noreply.github.com>
+Date: Thu, 5 Nov 2026 11:44:33 +0800
+Subject: [PATCH 13/15] Ice: short backoff when the transmit queue is full
+
+On ESP-IDF, sendto() on a UDP socket returns ENOMEM when lwIP cannot queue
+the packet to the network interface - the hosted transmit queue is full for
+a moment. The retry path slept 50 ms per attempt, so under a busy 2.4 GHz
+channel the video sender spent 50-150 ms on single frames: frames bunched,
+the viewer's jitter buffer grew to ~300 ms and the adaptive rate controller
+read the stalls as congestion and cut the bitrate. The queue drains within a
+millisecond; wait 2 ms per attempt instead.
+---
+ src/source/Ice/SocketConnection.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/source/Ice/SocketConnection.c b/src/source/Ice/SocketConnection.c
+index a8b5939040..b7f783d1b5 100644
+--- a/src/source/Ice/SocketConnection.c
++++ b/src/source/Ice/SocketConnection.c
+@@ -553,8 +553,12 @@ STATUS socketSendDataWithRetry(PSocketConnection pSocketConnection, PBYTE buf, U
+                     break;
+                 }
+             } else if (errorNum == EINTR || errorNum == ENOMEM || errno == ENOBUFS) {
+-                /* nothing need to be done, just retry */
+-                THREAD_SLEEP(50 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND * (socketWriteAttempt + 1));
++                /* The link below could not take the packet (on ESP-IDF, lwIP returns ENOMEM when
++                 * the netif's transmit queue is full). The stack drains it within a millisecond;
++                 * backing off 50 ms per attempt held a live video sender for 50-150 ms per frame
++                 * on a busy 2.4 GHz channel, so frames bunched, the viewer's jitter buffer grew
++                 * to ~300 ms and the rate ladder read the stall as congestion. */
++                THREAD_SLEEP(2 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND * (socketWriteAttempt + 1));
+             } else {
+                 /* fatal error from send() */
+                 DLOGE("sendto() socket %d failed with errno %s(%d)", pSocketConnection->localSocket, getErrorString(errorNum), errorNum);
+-- 
+2.52.0
+

@@ -1,0 +1,38 @@
+From 3a17fdb1457233a04d91a79658c8306ec07d5fa2 Mon Sep 17 00:00:00 2001
+From: Ivan Theng <88478793+ivanthengwr@users.noreply.github.com>
+Date: Thu, 5 Nov 2026 18:51:50 +0800
+Subject: [PATCH 14/15] Ice: let the build override the disconnection grace
+ period
+
+KVS_ICE_ENTER_STATE_DISCONNECTION_GRACE_PERIOD is two keep-alive intervals
+(30 s), sized for a peer that only sends keep-alives. A libwebrtc viewer sends
+STUN consent checks every 2.5 s and RTCP every second, so a session whose
+inbound traffic stopped is dead long before 30 s - and until it is declared
+dead, every frame the sender writes still goes to it. Guard the define so a
+port can set a shorter period.
+---
+ src/source/Ice/IceAgent.h | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/source/Ice/IceAgent.h b/src/source/Ice/IceAgent.h
+index 48432edcf0..6b54366fa9 100644
+--- a/src/source/Ice/IceAgent.h
++++ b/src/source/Ice/IceAgent.h
+@@ -31,8 +31,13 @@ extern "C" {
+ /* Control the calling rate of iceCandidateGatheringTimerTask. Can affect STUN TURN candidate gathering time */
+ #define KVS_ICE_GATHER_CANDIDATE_TIMER_POLLING_INTERVAL (50 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND)
+ 
+-/* ICE should've received at least one keep alive within this period. Since keep alives are send every 15s */
++/* ICE should've received at least one keep alive within this period. Since keep alives are send every 15s.
++ * Overridable at build time: a peer that is known to send STUN consent checks and RTCP every few
++ * seconds (a browser or libwebrtc viewer) can be declared gone much sooner than two keep-alive
++ * intervals, which matters when a departed viewer's dead session keeps costing the sender. */
++#ifndef KVS_ICE_ENTER_STATE_DISCONNECTION_GRACE_PERIOD
+ #define KVS_ICE_ENTER_STATE_DISCONNECTION_GRACE_PERIOD (2 * KVS_ICE_SEND_KEEP_ALIVE_INTERVAL)
++#endif
+ #define KVS_ICE_ENTER_STATE_FAILED_GRACE_PERIOD        (15 * HUNDREDS_OF_NANOS_IN_A_SECOND)
+ 
+ #define STUN_HEADER_MAGIC_BYTE_OFFSET 4
+-- 
+2.52.0
+

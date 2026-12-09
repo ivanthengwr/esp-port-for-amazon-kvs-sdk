@@ -1,0 +1,34 @@
+From 2e15e6b40675b6bd181654022c0921d9f6c55173 Mon Sep 17 00:00:00 2001
+From: Ivan Theng <88478793+ivanthengwr@users.noreply.github.com>
+Date: Fri, 25 Sep 2026 13:03:16 +0800
+Subject: [PATCH 11/15] Sctp: keep the path MTU under the DTLS record limit
+
+A 1188-byte SCTP fragment plus DTLS AES-GCM overhead exceeds the 1200-byte
+DTLS MTU, so mbedTLS refused the record and every data-channel message
+larger than one fragment stalled the ordered stream. Use 1100.
+---
+ src/source/Sctp/Sctp.h | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/source/Sctp/Sctp.h b/src/source/Sctp/Sctp.h
+index a389d3964b..c73cd382fe 100644
+--- a/src/source/Sctp/Sctp.h
++++ b/src/source/Sctp/Sctp.h
+@@ -11,8 +11,12 @@
+ extern "C" {
+ #endif
+ 
+-// 1200 - 12 (SCTP header Size)
+-#define SCTP_MTU                         1188
++// Must leave room for the DTLS record overhead inside DEFAULT_MTU_SIZE_BYTES
++// (1200): AES-GCM adds 13 (header) + 8 (explicit nonce) + 16 (tag) = 37 bytes,
++// so a 1188-byte SCTP packet became a 1225-byte record that mbedTLS refused.
++// Every data-channel message longer than one fragment then stalled the
++// ordered stream for the rest of the session. 1100 keeps ~60 bytes spare.
++#define SCTP_MTU                         1100
+ #define SCTP_MAX_STREAMS                 300 // outbound and inbound streams negotiated per association
+ #define SCTP_ASSOCIATION_DEFAULT_PORT    5000
+ #define SCTP_DCEP_HEADER_LENGTH          12
+-- 
+2.52.0
+

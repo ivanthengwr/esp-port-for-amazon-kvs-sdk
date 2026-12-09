@@ -42,14 +42,14 @@ others:
 - awslabs#2146: `PREFER_DYNAMIC_ALLOCS`, which heap-allocates the signaling payload, URL and JSON
   buffers and the TURN channel-data buffer.
 
-All four patches apply cleanly against this base (`git am`, no fuzz). 0001's
+All patches apply cleanly against this base (`git am`, no fuzz). 0001's
 `LwsApiCalls.c` part sits on top of awslabs#2401's reconnect and receive-worker code and awslabs#2425's
 message drop. 0001's dynamic-allocation part is upstream as awslabs#2146, so it is dropped. The SDP-renegotiation patches were dropped earlier (that flow is upstream
 as awslabs#2214, in 1.20.0). 0005 is upstream as awslabs#2392 and 0004 as
 awslabs#2385, so both are dropped. 0003 was dropped as unnecessary; see its note.
 An earlier 0006, the `pSeenTransceivers` fix, is upstream as awslabs#2415. The
 current 0006 is the WSS ping interval guard. The numbers of the remaining patches
-are unchanged.
+are unchanged; the camera patches start at 0011.
 
 | # | Patch | Category | Upstream PR / status |
 |---|-------|----------|----------------------|
@@ -60,6 +60,12 @@ are unchanged.
 | ~~0005~~ | Crypto: hash the DTLS certificate through `mbedtls_md()` | portability | **upstream** as [awslabs#2392](https://github.com/awslabs/amazon-kinesis-video-streams-webrtc-sdk-c/pull/2392); dropped |
 | 0006 | Signaling: let the build override the WSS ping interval (`#ifndef` guard around `SIGNALING_SERVICE_WSS_PING_PONG_INTERVAL_IN_SECONDS`) | aligned | candidate: two-line guard, not yet proposed upstream |
 | 0010 | Signaling: end the fetch and GET_TOKEN back-offs on shutdown | aligned | not yet raised upstream |
+| 0011 | Sctp: keep the SCTP path MTU under the DTLS record limit (1188 -> 1100 so a full fragment plus AES-GCM overhead fits the 1200-byte DTLS MTU) | portability | candidate — not yet submitted; the arithmetic is the same on any mbedTLS build |
+| 0012 | Rtp: playout-delay RTP header extension and per-transceiver packet pacing (`transceiverSetPlayoutDelay()`, `transceiverSetPacketPacing()`) | feature | candidate — not yet submitted; used for recorded-playback sessions |
+| 0013 | Ice: 2 ms per-attempt backoff instead of 50 ms when `sendto()` returns `ENOMEM`/`ENOBUFS` (lwIP: netif transmit queue full for a moment) | ESP-IDF/lwIP-specific | candidate — behaviour is harmless upstream; on hosted Wi-Fi the 50 ms sleeps bunched frames and inflated the viewer's jitter buffer to ~300 ms |
+| 0014 | Ice: `KVS_ICE_ENTER_STATE_DISCONNECTION_GRACE_PERIOD` becomes overridable (`#ifndef`); the kvs_webrtc component sets it to 8 s | Aligned with upstream | candidate — upstream's 30 s (two keep-alive intervals) assumes a peer that only sends keep-alives; a libwebrtc viewer sends consent checks every 2.5 s and RTCP every second. A camera serving a departed viewer's dead session for 30 s (every frame still written to it) ran the other viewer at 16 fps for 20 s on a view switch. Note: a KVS-SDK peer that only keep-alives every 15 s would be declared gone at 8 s; the camera's viewers are the app |
+| 0015 | Signaling: `signalingStateMachineIterator()` sleeps 20 ms between two steps that leave the state unchanged | Aligned with upstream | candidate — a same-state step with result OK gets no backoff from the transition hook, so the loop re-ran it at once with `stateLock` held until the 15 s connect/disconnect timeout. Seen on the ESP port when a disconnect found the WebSocket still up (task watchdog on `webrtc_run` every idle refresh); upstream's LWS listener normally drops `connected` first, so there it is a latent spin on any state that returns OK without progressing |
+| 0016 | PeerConnection: audio transceivers take their jitter buffer latency from `DEFAULT_AUDIO_JITTER_BUFFER_MAX_LATENCY` (`#ifndef`, defaults to the video value); the kvs_webrtc component sets it to 60 ms | Aligned with upstream | candidate — the jitter buffer holds everything behind a missing packet until a newer packet is `maxLatency` ahead. For video that leaves time for a NACK; audio is never retransmitted, so each lost Opus packet held the received audio for 2 s and then delivered 2 s of it at once (talkback on the camera speaker arrived late and stayed late) |
 
 > **Not carried as patches:** the upstream `Network.c` uses POSIX `getifaddrs()`,
 > which ESP-IDF does not ship, so the ESP-IDF adaptation lives as a full port file
@@ -174,6 +180,23 @@ both signaling backends use one cadence. `Signaling.c` derives
 `secs_since_valid_ping` from the same constant, so the two move together. With
 nothing defined the default stays 10 s.
 
+**0011 — Keep the SCTP path MTU under the DTLS record limit.** The SDK set the
+SCTP path MTU to 1188. A full 1188-byte fragment plus the DTLS AES-GCM record
+overhead exceeds the 1200-byte DTLS MTU, so mbedTLS refused the record, and
+every data-channel message longer than one fragment (a ~25 KB poster, a 4 KB
+probe) stalled the ordered stream for the rest of the session. 1100 leaves
+room for the overhead. Verified with 4/16/32 KB messages.
+
+**0012 — Playout-delay header extension and per-transceiver packet pacing.**
+Two per-transceiver knobs, both public in `Include.h`:
+`transceiverSetPlayoutDelay(xcvr, minMs, maxMs)` sends the playout-delay RTP
+header extension on every packet once the remote has offered it (libwebrtc
+peers offer it for video by default), asking the viewer to hold the media in
+its jitter buffer; `transceiverSetPacketPacing(xcvr, packetsPerMs)` spreads a
+frame's RTP packets over time instead of one burst. Both are for media that is
+not live (recorded playback over the same session); 0 restores low-latency
+behaviour.
+
 ## Patches-removal schedule
 
 The "aligned" patches represent local divergence from upstream and drop as the
@@ -185,5 +208,9 @@ matching PRs land:
 | ~~0005~~ | dropped: upstream as awslabs#2392 |
 | 0006 | the build override is accepted upstream |
 | 0010 | the shutdown check is accepted upstream |
+| 0011 | upstream lowers the SCTP path MTU, or derives it from the DTLS MTU |
+| 0012 | upstream ships playout-delay / pacing controls on the transceiver |
+| 0013 | upstream backs off on `ENOMEM` for less than a frame period, or lwIP stops returning it for a momentarily full netif queue |
+| 0014 | upstream makes the disconnection grace period configurable (or derives it from the peer's observed check interval) |
 
 Keep this file up-to-date as patches are added, removed, or split.

@@ -1,0 +1,64 @@
+From 523f82dcfdb2a4db2b965e330beb38fe4f712812 Mon Sep 17 00:00:00 2001
+From: Ivan Theng <88478793+ivanthengwr@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 14:31:17 +0800
+Subject: [PATCH 15/15] Signaling: yield when a state-machine step does not
+ advance
+
+signalingStateMachineIterator() steps the machine until it reaches the target
+state or the deadline passes. A step that returns the same state with result OK
+gets no backoff from the transition hook, so the loop ran it again immediately,
+with stateLock held, until the 15 s connect/disconnect timeout: on a single-core
+RTOS that starves the idle task (task watchdog) and every caller waiting for the
+lock. Sleep 20 ms between two steps that leave the state unchanged. Reaching the
+final state still returns at once.
+---
+ src/source/Signaling/StateMachine.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/source/Signaling/StateMachine.c b/src/source/Signaling/StateMachine.c
+index 0fe991a077..11e9022ebc 100644
+--- a/src/source/Signaling/StateMachine.c
++++ b/src/source/Signaling/StateMachine.c
+@@ -124,10 +124,12 @@ CleanUp:
+     return retStatus;
+ }
+ 
++#define SIGNALING_STATE_MACHINE_SAME_STATE_YIELD (20 * HUNDREDS_OF_NANOS_IN_A_MILLISECOND)
++
+ STATUS signalingStateMachineIterator(PSignalingClient pSignalingClient, UINT64 expiration, UINT64 finalState)
+ {
+     ENTERS();
+-    UINT64 currentTime;
++    UINT64 currentTime, prevState;
+     UINT32 i;
+     STATUS retStatus = STATUS_SUCCESS;
+     PStateMachineState pState = NULL;
+@@ -136,6 +138,9 @@ STATUS signalingStateMachineIterator(PSignalingClient pSignalingClient, UINT64 e
+     MUTEX_LOCK(pSignalingClient->stateLock);
+     locked = TRUE;
+ 
++    CHK_STATUS(getStateMachineCurrentState(pSignalingClient->pStateMachine, &pState));
++    prevState = pState->state;
++
+     while (TRUE) {
+         CHK(pSignalingClient != NULL, STATUS_NULL_ARG);
+ 
+@@ -174,6 +179,15 @@ STATUS signalingStateMachineIterator(PSignalingClient pSignalingClient, UINT64 e
+         DLOGV("State Machine - Current state: 0x%016" PRIx64, pState->state);
+ 
+         CHK(!(pState->state == finalState), STATUS_SUCCESS);
++
++        // A step that leaves the machine in the same state without asking for a wait
++        // (result OK, so the transition hook adds no backoff) would run again at once.
++        // This loop holds stateLock, so it would spin until `expiration` (15 s for
++        // connect and disconnect) and starve every other task on the core. Yield.
++        if (pState->state == prevState) {
++            THREAD_SLEEP(SIGNALING_STATE_MACHINE_SAME_STATE_YIELD);
++        }
++        prevState = pState->state;
+     }
+ 
+ CleanUp:
+-- 
+2.52.0
+
