@@ -37,6 +37,9 @@ VOID wakeEspSignalingWaits(VOID);
 // A state's backoff sleep, cut short once the client is shutting down
 VOID signalingSleepUntilUnlessShutdown(PSignalingClient pSignalingClient, UINT64 time);
 
+/* TRUE while the signaling WebSocket is connected (transport-level check). */
+BOOL espSignalingWebSocketIsConnected(void);
+
 #ifdef __cplusplus
 }
 #endif

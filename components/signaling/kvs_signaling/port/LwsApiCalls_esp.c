@@ -700,7 +700,22 @@ static void esp_websocket_event_handler(void *handler_args, esp_event_base_t bas
                 }
 
                 ESP_LOGD(TAG, "Received WebSocket data: %.*s", data->data_len, data->data_ptr);
+                /* One line per delivery while the cut-short parse (0x1500000c) is chased:
+                 * which chunk of which frame this is, as the transport reports it. */
+                ESP_LOGI(TAG, "ws data: op=0x%x fin=%d off=%d len=%d of %d", data->op_code, data->fin,
+                         data->payload_offset, data->data_len, data->payload_len);
 
+                /* A frame that starts over (offset 0, not a continuation) while an
+                 * earlier one is still half-assembled means that one never finished -
+                 * a read that failed mid-frame leaves its head behind - and gluing this
+                 * message to its tail would fail the parse of this message and of every
+                 * one after it until the socket drops. */
+                if (data->payload_offset == 0 && data->op_code != WS_TRANSPORT_OPCODES_CONT &&
+                    gWebSocketDataBuffer != NULL && gWebSocketDataBuffer->currentSize > 0) {
+                    ESP_LOGW(TAG, "Dropping %" PRIu32 " bytes of an unfinished WebSocket message before a new frame",
+                             gWebSocketDataBuffer->currentSize);
+                    resetWebSocketBuffer();
+                }
                 // Process the message now using our buffer append function
                 /* fin is the frame's FIN bit and is set on every chunk of a frame larger than
                  * the RX buffer; only the chunk that reaches payload_len ends the message. */
@@ -905,6 +920,7 @@ STATUS handleReceivedSignalingMessage(PSignalingClient pSignalingClient, PCHAR m
     jsmn_parser parser;
     jsmntok_t* tokens = NULL;
     UINT32 tokenCount;
+    INT32 jsmnResult = 0;
     UINT32 i, strLen;
     BOOL parsedStatusResponse = FALSE, jsonInIceServerList = FALSE, iceLocked = FALSE;
     CHAR messageTypeStr[MAX_SIGNALING_MESSAGE_TYPE_LEN + 1] = {0};
@@ -932,7 +948,8 @@ STATUS handleReceivedSignalingMessage(PSignalingClient pSignalingClient, PCHAR m
 
     // Parse the incoming JSON message
     jsmn_init(&parser);
-    tokenCount = jsmn_parse(&parser, message, messageLength, tokens, MAX_JSON_TOKEN_COUNT);
+    jsmnResult = jsmn_parse(&parser, message, messageLength, tokens, MAX_JSON_TOKEN_COUNT);
+    tokenCount = (UINT32) jsmnResult;
 
     // Verify we have at least the outer JSON object
     CHK(tokenCount >= 1, STATUS_INVALID_API_CALL_RETURN_JSON);
@@ -1180,7 +1197,15 @@ CleanUp:
     SAFE_MEMFREE(pRecvMsg);
 
     if (STATUS_FAILED(retStatus)) {
-        ESP_LOGE(TAG, "Failed to parse signaling message with status 0x%08" PRIx32, retStatus);
+        /* Say what was rejected, not only that something was: the length, the jsmn
+         * verdict (-1 too many tokens, -2 invalid, -3 cut short - a chunk taken for
+         * a whole message) and the start of the text, which names the sender and
+         * the type but never carries a credential. */
+        ESP_LOGE(TAG, "Failed to parse signaling message with status 0x%08" PRIx32
+                 " (len %" PRIu32 ", jsmn %" PRId32 ", type '%s', starts: %.64s, ends: %s)",
+                 retStatus, messageLength, jsmnResult, messageTypeStr,
+                 message != NULL ? message : "",
+                 (message != NULL && messageLength > 24) ? message + messageLength - 24 : "");
     }
 
     return retStatus;
@@ -1601,6 +1626,24 @@ CleanUp:
     SAFE_MEMFREE(url);
 
     return retStatus;
+}
+
+/* Whether the signaling WebSocket is up right now, straight from the transport.
+ * The SDK state machine can sit at READY after a re-fetch while the socket from
+ * the previous connect is still open (connectSignalingState() skips the connect
+ * when `connected` is set): callers that need "can a viewer reach us" must ask
+ * the socket, not the state machine. */
+BOOL espSignalingWebSocketIsConnected(void)
+{
+    BOOL up = FALSE;
+    if (gEspSignalingClientWrapper != NULL && IS_VALID_MUTEX_VALUE(gEspSignalingClientWrapper->wsClientLock)) {
+        MUTEX_LOCK(gEspSignalingClientWrapper->wsClientLock);
+        if (gEspSignalingClientWrapper->wsClient != NULL) {
+            up = esp_websocket_client_is_connected(gEspSignalingClientWrapper->wsClient);
+        }
+        MUTEX_UNLOCK(gEspSignalingClientWrapper->wsClientLock);
+    }
+    return up;
 }
 
 STATUS connectSignalingChannelEsp(PSignalingClient pSignalingClient, UINT64 time)

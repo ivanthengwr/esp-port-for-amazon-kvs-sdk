@@ -10,6 +10,7 @@
 #include <freertos/semphr.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 #include <esp_work_queue.h>
 #include "sdkconfig.h"
@@ -133,13 +134,61 @@ static void esp_webrtc_handle_work_queue(void)
 static QueueHandle_t work_queue;
 #define WORK_QUEUE_READY() (work_queue != NULL)
 
+/* The job the worker is executing right now, for the "queue full" diagnostic:
+ * a full queue almost always means one job never returned, and the function
+ * address (resolve with addr2line) says which. */
+static volatile esp_work_fn_t s_running_fn;
+static volatile TickType_t s_running_since;
+static esp_timer_handle_t s_stuck_timer;
+
+/* A job stuck this long has deadlocked the worker: every signaling message
+ * (offers, answers, candidates, local and cloud) queues behind it and the camera
+ * can no longer start a stream until it reboots. Observed case: the KVS
+ * message handler blocked on sampleConfigurationObjLock while a session free
+ * never returned (two connListener tasks left alive); the camera sat deaf for
+ * 200+ s. Aborting turns that into a ~20 s outage and, with
+ * CONFIG_ESP_COREDUMP_ENABLE_TO_UART, a core dump with every task's backtrace,
+ * which is the evidence needed to fix the deadlock itself. A legitimately slow
+ * job (a 17 s signaling fetch has been seen) stays well under this. */
+#ifndef ESP_WORK_QUEUE_STUCK_ABORT_MS
+#define ESP_WORK_QUEUE_STUCK_ABORT_MS 60000
+#endif
+
+/* Periodic check so a job that never returns is reported while it is stuck,
+ * not only once the queue behind it has filled up. */
+static void stuck_check_cb(void *arg)
+{
+    (void) arg;
+    esp_work_fn_t running = s_running_fn;
+    if (running) {
+        uint32_t ms = (uint32_t) pdTICKS_TO_MS(xTaskGetTickCount() - s_running_since);
+        if (ms >= 10000) {
+            ESP_LOGW(TAG, "Worker stuck in %p for %u ms (%u queued behind it)", (void *) running,
+                     (unsigned) ms, (unsigned) uxQueueMessagesWaiting(work_queue));
+        }
+        if (ms >= ESP_WORK_QUEUE_STUCK_ABORT_MS) {
+            ESP_LOGE(TAG, "Worker stuck in %p for %u ms: the work queue is dead, aborting for a core dump and restart",
+                     (void *) running, (unsigned) ms);
+            abort();
+        }
+    }
+}
+
 static void esp_webrtc_handle_work_queue(void)
 {
     esp_work_queue_entry_t work_queue_entry;
     /* 2 sec delay to prevent spinning */
     BaseType_t ret = xQueueReceive(work_queue, &work_queue_entry, 2000 / portTICK_PERIOD_MS);
     while (ret == pdTRUE) {
+        s_running_fn = work_queue_entry.work_fn;
+        s_running_since = xTaskGetTickCount();
         work_queue_entry.work_fn(work_queue_entry.priv_data);
+        TickType_t took = xTaskGetTickCount() - s_running_since;
+        s_running_fn = NULL;
+        if (took > pdMS_TO_TICKS(5000)) {
+            ESP_LOGW(TAG, "Slow work item %p took %u ms", (void *) work_queue_entry.work_fn,
+                     (unsigned) pdTICKS_TO_MS(took));
+        }
         vTaskDelay(pdMS_TO_TICKS(10)); // Yield to avoid starvation to other tasks
         ret = xQueueReceive(work_queue, &work_queue_entry, 0);
     }
@@ -158,6 +207,14 @@ static void esp_work_queue_task(void *param)
 {
     s_worker_task = xTaskGetCurrentTaskHandle();
     ESP_LOGI(TAG, "ESP Work Queue task started.");
+#if !CONFIG_IDF_TARGET_LINUX
+    if (!s_stuck_timer) {
+        const esp_timer_create_args_t args = { .callback = stuck_check_cb, .name = "workq_wd" };
+        if (esp_timer_create(&args, &s_stuck_timer) == ESP_OK) {
+            esp_timer_start_periodic(s_stuck_timer, 10 * 1000 * 1000);
+        }
+    }
+#endif
     while (queue_state != WORK_QUEUE_STATE_STOP_REQUESTED) {
         esp_webrtc_handle_work_queue();
     }
@@ -190,8 +247,15 @@ esp_err_t esp_work_queue_add_task_timeout(esp_work_fn_t work_fn, void *priv_data
     unsigned pending = (unsigned) uxQueueMessagesWaiting(work_queue);
 #endif
 
+#if CONFIG_IDF_TARGET_LINUX
     ESP_LOGW(TAG, "Failed to add work task (queue full: %u/%u pending, waited %u ms)",
              pending, (unsigned) queue_config.size, (unsigned) timeout_ms);
+#else
+    esp_work_fn_t running = s_running_fn;
+    ESP_LOGW(TAG, "Failed to add work task (queue full: %u/%u pending, waited %u ms); worker busy in %p for %u ms",
+             pending, (unsigned) queue_config.size, (unsigned) timeout_ms, (void *) running,
+             running ? (unsigned) pdTICKS_TO_MS(xTaskGetTickCount() - s_running_since) : 0U);
+#endif
     return ESP_FAIL;
 }
 

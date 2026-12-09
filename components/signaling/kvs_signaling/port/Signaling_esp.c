@@ -744,8 +744,21 @@ STATUS signalingFetchSync(PSignalingClient pSignalingClient)
 
     // if we're not failing from a bad token, set the result to OK to that fromGetToken will move
     // to getEndpoint, describe, or create. If it is bad, keep reiterating on token.
+    //
+    // "Bad" must include having no usable credentials at all. The callback credential
+    // provider leaves pAwsCredentials NULL when a fetch fails (the IoT
+    // credentials request lost its TLS handshake to an internal-RAM shortage during
+    // two-way video). With result forced to OK the token step is skipped on every
+    // reconnect and describeChannel() fails its NULL-credentials check in 0 ms, for
+    // good (DESCRIBE_CALL_FAILED, no network traffic, 16 minutes until a reboot).
+    // Expired credentials take the same path through the expiration check there.
     result = ATOMIC_LOAD(&pSignalingClient->result);
-    if (result != SERVICE_CALL_NOT_AUTHORIZED) {
+    if (pSignalingClient->pAwsCredentials == NULL ||
+        SIGNALING_GET_CURRENT_TIME(pSignalingClient) >= pSignalingClient->pAwsCredentials->expiration) {
+        DLOGW("No valid credentials on fetch (%s); fetching a token before describe",
+              pSignalingClient->pAwsCredentials == NULL ? "none" : "expired");
+        ATOMIC_STORE(&pSignalingClient->result, (SIZE_T) SERVICE_CALL_NOT_AUTHORIZED);
+    } else if (result != SERVICE_CALL_NOT_AUTHORIZED) {
         ATOMIC_STORE(&pSignalingClient->result, (SIZE_T) SERVICE_CALL_RESULT_OK);
     }
     CHK_STATUS(signalingStateMachineIterator(pSignalingClient, SIGNALING_GET_CURRENT_TIME(pSignalingClient) + ESP_SIGNALING_CONNECT_SYNC_TIMEOUT,

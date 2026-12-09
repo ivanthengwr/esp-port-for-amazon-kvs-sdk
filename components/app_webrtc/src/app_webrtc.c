@@ -30,6 +30,24 @@ static const char *TAG = "app_webrtc";
  * sessionCleanupWait() to finish before it starts freeing what that loop uses. */
 #define APP_WEBRTC_RECONNECT_DRAIN_TIMEOUT_MS  30000
 
+/* Recreate the idle signaling connection this often to stay ahead of the KVS
+ * master "zombie WebSocket" staleness (viewer offers silently stop arriving
+ * after ~10 min idle). Only fires when no viewer is streaming. */
+#define APP_WEBRTC_SIGNALING_IDLE_REFRESH_MS   (5 * 60 * 1000)
+
+/* Reconnect bookkeeping for the signaling client, used by sessionCleanupWait().
+ * File scope so the signaling state callback can reset it the moment a
+ * connection succeeds. As function statics they were only reset by a "verify"
+ * step inside the recreate branch, which the CONNECTED callback had already
+ * disabled by clearing the recreate flag: s_sigConnectionInProgress then stayed
+ * TRUE for good, every later loss waited out a 15 s "connection timeout" plus
+ * the backoff, and a viewer's offer sent in that window was never answered
+ * (12 s deaf after the socket was reset, two offers lost). */
+static UINT32 s_sigRetryCount = 0;
+static UINT64 s_sigLastRetryTime = 0;
+static UINT64 s_sigConnectionStartTime = 0;
+static BOOL   s_sigConnectionInProgress = FALSE;
+
 typedef struct {
     app_webrtc_event_callback_t callback;
     void* user_ctx;
@@ -219,9 +237,16 @@ static WEBRTC_STATUS signalingClientStateChangedWrapper(uint64_t customData, web
             raiseEvent(APP_WEBRTC_EVENT_SIGNALING_CONNECTED, 0, NULL, "Signaling client connected");
             pStateStr = stateStrConnected;
 
-            // Reset retry logic on successful connection
+            // Reset retry logic on successful connection, so that the next loss
+            // (recreate flag + cvar broadcast from signalingClientError) reconnects
+            // on the very next pass of sessionCleanupWait() instead of after a
+            // stale "connection in progress" timeout and backoff.
             if (gSampleConfiguration != NULL) {
                 ATOMIC_STORE_BOOL(&gSampleConfiguration->recreate_signaling_client, FALSE);
+                gSampleConfiguration->signalingConnectedTimeMs = GETTIME() / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+                s_sigConnectionInProgress = FALSE;
+                s_sigRetryCount = 0;
+                s_sigLastRetryTime = 0;
                 ESP_LOGD(TAG, "Signaling client connected successfully, retry logic reset");
             }
             break;
@@ -258,8 +283,7 @@ STATUS signalingClientError(UINT64 customData, STATUS status, PCHAR msg, UINT32 
         status == WEBRTC_STATUS_SIGNALING_RECONNECT_FAILED ||
         status == WEBRTC_STATUS_SIGNALING_CONNECTION_LOST ||
         status == WEBRTC_STATUS_SIGNALING_AUTH_FAILED) {
-        DLOGI("DEBUG: Signaling error (category: %s) requires reconnection, setting recreateSignalingClient=TRUE",
-              WEBRTC_STATUS_IS_SIGNALING_ERROR(status) ? "SIGNALING" : "OTHER");
+        ESP_LOGW(TAG, "Signaling connection lost (0x%08" PRIx32 "): reconnecting", status);
         ATOMIC_STORE_BOOL(&pSampleConfiguration->recreate_signaling_client, TRUE);
         CVAR_BROADCAST(pSampleConfiguration->cvar);
     } else if (WEBRTC_STATUS_IS_SIGNALING_ERROR(status)) {
@@ -913,6 +937,24 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
         // Signaling reconnection should be handled by the signaling interface implementation
         // if needed for specific use cases.
 
+        /* Idle signaling-staleness refresh. The KVS master's signaling WebSocket
+         * can go "zombie": still up at the WS level (keepalive pongs flow) but
+         * AWS stops delivering viewer offers, so a viewer hangs at "connecting"
+         * until the device reboots (observed after ~10 min idle). Proactively
+         * recreate the signaling client while no one is streaming, before
+         * staleness sets in, reusing the existing recreate path. */
+        if (pSampleConfiguration->streamingSessionCount == 0 &&
+            pSampleConfiguration->signalingConnectedTimeMs != 0 &&
+            !ATOMIC_LOAD_BOOL(&pSampleConfiguration->recreate_signaling_client)) {
+            UINT64 nowMs = GETTIME() / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+            if (nowMs - pSampleConfiguration->signalingConnectedTimeMs > APP_WEBRTC_SIGNALING_IDLE_REFRESH_MS) {
+                DLOGI("Idle signaling refresh: up %llu ms, no viewers - recreating to avoid staleness",
+                      (unsigned long long)(nowMs - pSampleConfiguration->signalingConnectedTimeMs));
+                pSampleConfiguration->signalingConnectedTimeMs = nowMs;
+                ATOMIC_STORE_BOOL(&pSampleConfiguration->recreate_signaling_client, TRUE);
+            }
+        }
+
         // Check if we need to re-create the signaling client on-the-fly with retry mechanism
         BOOL needsRecreate = ATOMIC_LOAD_BOOL(&pSampleConfiguration->recreate_signaling_client);
         if (needsRecreate) {
@@ -934,29 +976,29 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
                 60 * HUNDREDS_OF_NANOS_IN_A_SECOND   // 60 seconds (max)
             };
             UINT32 maxRetryIndex = ARRAY_SIZE(retryDelays) - 1;
-            UINT32 currentRetryIndex = MIN(retryCount, maxRetryIndex);
+            UINT32 currentRetryIndex = MIN(s_sigRetryCount, maxRetryIndex);
             UINT64 retryDelay = retryDelays[currentRetryIndex];
 
             // Connection timeout: 15 seconds
             const UINT64 CONNECTION_TIMEOUT = 15 * HUNDREDS_OF_NANOS_IN_A_SECOND;
 
             // Check for connection timeout
-            if (connectionInProgress && (currentTime - connectionStartTime >= CONNECTION_TIMEOUT)) {
+            if (s_sigConnectionInProgress && (currentTime - s_sigConnectionStartTime >= CONNECTION_TIMEOUT)) {
                 DLOGE("Connection attempt timed out after %llu seconds, marking as failed",
                       (unsigned long long) (CONNECTION_TIMEOUT / HUNDREDS_OF_NANOS_IN_A_SECOND));
-                connectionInProgress = FALSE;
-                retryCount++;
-                lastRetryTime = currentTime;
+                s_sigConnectionInProgress = FALSE;
+                s_sigRetryCount++;
+                s_sigLastRetryTime = currentTime;
                 // Keep recreate_signaling_client flag TRUE to continue retrying
             }
 
             // Check if enough time has passed since last retry attempt
-            BOOL shouldRetry = !connectionInProgress &&
-                             ((lastRetryTime == 0) || (currentTime - lastRetryTime >= retryDelay));
+            BOOL shouldRetry = !s_sigConnectionInProgress &&
+                             ((s_sigLastRetryTime == 0) || (currentTime - s_sigLastRetryTime >= retryDelay));
 
             if (shouldRetry) {
-                DLOGI("Reconnecting signaling client (attempt %d, delay: %llu seconds)",
-                      retryCount + 1, (unsigned long long) (retryDelay / HUNDREDS_OF_NANOS_IN_A_SECOND));
+                ESP_LOGI(TAG, "Reconnecting signaling client (attempt %u, delay %u s)",
+                      (unsigned) s_sigRetryCount + 1, (unsigned) (retryDelay / HUNDREDS_OF_NANOS_IN_A_SECOND));
 
                 // Disconnect and reconnect (don't abort loop on disconnect failure —
                 // the connection may already be broken, which is why we're reconnecting).
@@ -989,8 +1031,8 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
                 }
 
                 // Mark connection as starting
-                connectionInProgress = TRUE;
-                connectionStartTime = currentTime;
+                s_sigConnectionInProgress = TRUE;
+                s_sigConnectionStartTime = currentTime;
 
                 retStatus = gWebRtcAppConfig.signaling_client_if->connect(gSignalingClientData);
 
@@ -1014,12 +1056,12 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
 
                 if (STATUS_FAILED(retStatus)) {
                     // Immediate failure - update retry tracking
-                    connectionInProgress = FALSE;
-                    retryCount++;
-                    lastRetryTime = currentTime;
+                    s_sigConnectionInProgress = FALSE;
+                    s_sigRetryCount++;
+                    s_sigLastRetryTime = currentTime;
                     DLOGE("Failed to start signaling client connection: 0x%08x (attempt %d, next retry in %llu seconds)",
-                          retStatus, retryCount,
-                          (unsigned long long) (retryDelays[MIN(retryCount, maxRetryIndex)] / HUNDREDS_OF_NANOS_IN_A_SECOND));
+                          retStatus, s_sigRetryCount,
+                          (unsigned long long) (retryDelays[MIN(s_sigRetryCount, maxRetryIndex)] / HUNDREDS_OF_NANOS_IN_A_SECOND));
 
                     // Reset status to avoid breaking the loop
                     retStatus = STATUS_SUCCESS;
@@ -1028,19 +1070,19 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
                     // Wait for actual connection success in the next iteration
                     DLOGI("Signaling client connection started, waiting for completion...");
                 }
-            } else if (connectionInProgress) {
+            } else if (s_sigConnectionInProgress) {
                 DLOGD("Connection in progress for %llu seconds (timeout: %llu)",
-                      (unsigned long long) ((currentTime - connectionStartTime) / HUNDREDS_OF_NANOS_IN_A_SECOND),
+                      (unsigned long long) ((currentTime - s_sigConnectionStartTime) / HUNDREDS_OF_NANOS_IN_A_SECOND),
                       (unsigned long long) (CONNECTION_TIMEOUT / HUNDREDS_OF_NANOS_IN_A_SECOND));
             } else {
                 // Not time to retry yet
-                UINT64 timeUntilNextRetry = retryDelay - (currentTime - lastRetryTime);
+                UINT64 timeUntilNextRetry = retryDelay - (currentTime - s_sigLastRetryTime);
                 DLOGD("Waiting %llu more seconds before next reconnection attempt",
                       (unsigned long long) (timeUntilNextRetry / HUNDREDS_OF_NANOS_IN_A_SECOND));
             }
 
             // Check if connection actually succeeded by checking signaling state
-            if (connectionInProgress) {
+            if (s_sigConnectionInProgress) {
                 webrtc_signaling_state_t currentState = WEBRTC_SIGNALING_STATE_NEW;
 
                 if (gWebRtcAppConfig.signaling_client_if->get_state != NULL) {
@@ -1050,9 +1092,9 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
                         if (currentState == WEBRTC_SIGNALING_STATE_CONNECTED) {
                             /* Connection succeeded - reset retry tracking */
                             DLOGI("Signaling connection verified as connected");
-                            connectionInProgress = FALSE;
-                            retryCount = 0;
-                            lastRetryTime = 0;
+                            s_sigConnectionInProgress = FALSE;
+                            s_sigRetryCount = 0;
+                            s_sigLastRetryTime = 0;
                             /* The recreate_signaling_client flag should already be reset by state callback,
                              * but we can safely clear it here as well for robustness */
                             ATOMIC_STORE_BOOL(&pSampleConfiguration->recreate_signaling_client, FALSE);
@@ -1060,9 +1102,9 @@ STATUS sessionCleanupWait(PSampleConfiguration pSampleConfiguration, bool isSign
                                    currentState == WEBRTC_SIGNALING_STATE_DISCONNECTED) {
                             /* Connection failed - mark for retry */
                             DLOGE("Signaling connection failed (state: %d), will retry", currentState);
-                            connectionInProgress = FALSE;
-                            retryCount++;
-                            lastRetryTime = currentTime;
+                            s_sigConnectionInProgress = FALSE;
+                            s_sigRetryCount++;
+                            s_sigLastRetryTime = currentTime;
                         }
                         /* else: still in CONNECTING state, keep waiting */
                     }
@@ -1925,9 +1967,9 @@ static void app_webrtc_runTask(void *pvParameters)
         if (g_early_data_channel_callbacks.callbacks_registered &&
             gWebRtcAppConfig.peer_connection_if->set_data_channel_callbacks != NULL) {
 
-            // Set the callbacks using the peer connection interface
+            // NULL session: global registry only (the client handle is not a session)
             WEBRTC_STATUS cbStatus = gWebRtcAppConfig.peer_connection_if->set_data_channel_callbacks(
-                                            g_kvs_webrtc_client,
+                                            NULL,
                                             g_early_data_channel_callbacks.onOpen,
                                             g_early_data_channel_callbacks.onMessage,
                                             g_early_data_channel_callbacks.custom_data
@@ -3271,7 +3313,7 @@ WEBRTC_STATUS app_webrtc_set_data_channel_callbacks(const char *peer_id,
     ESP_LOGD(TAG, "Stored early data channel callbacks for future peer connections");
 
     // If gSampleConfiguration is not initialized yet, we'll apply these callbacks when peers connect
-    if (gSampleConfiguration == NULL) {
+    if (gSampleConfiguration == NULL || !IS_VALID_MUTEX_VALUE(gSampleConfiguration->streamingSessionListReadLock)) {
         ESP_LOGD(TAG, "WebRTC not fully initialized yet, callbacks will be applied when peers connect");
         CHK(TRUE, retStatus);
     }
@@ -3289,9 +3331,18 @@ WEBRTC_STATUS app_webrtc_set_data_channel_callbacks(const char *peer_id,
     }
     MUTEX_UNLOCK(gSampleConfiguration->streamingSessionListReadLock);
 
-    // If peer not found, that's okay - we've stored the callbacks for future use
+    // If peer not found, that's okay - we've stored the callbacks for future use.
+    // When the client already exists (registration after init, or "*" for all
+    // peers) push them into the global registry now, otherwise messages from
+    // peers that connect later fall through to the echo fallback.
     if (!peer_found) {
         ESP_LOGD(TAG, "No streaming session found for peer: %s, callbacks will be applied when peer connects", peer_id);
+        if (g_kvs_webrtc_client != NULL &&
+            gWebRtcAppConfig.peer_connection_if != NULL &&
+            gWebRtcAppConfig.peer_connection_if->set_data_channel_callbacks != NULL) {
+            retStatus = gWebRtcAppConfig.peer_connection_if->set_data_channel_callbacks(
+                NULL, onOpen, onMessage, custom_data);
+        }
         CHK(TRUE, retStatus);
     }
 

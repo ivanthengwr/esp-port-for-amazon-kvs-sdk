@@ -2282,6 +2282,19 @@ static WEBRTC_STATUS kvsGetStateWrapper(void *pSignalingClient, webrtc_signaling
 
         if (STATUS_SUCCEEDED(status)) {
             *pState = convertKvsToWebrtcSignalingState(kvsState);
+            /* After an ICE/idle re-fetch the state machine stops at READY because
+             * connectSignalingState() finds the client already connected and skips
+             * the connect; the WebSocket from the previous connect is still up and
+             * viewers can reach us. Report that as CONNECTED, or app_webrtc's
+             * reconnect loop times out every attempt and re-runs the fetch forever
+             * (attempts 1..6 with 15 s timeouts on a healthy socket). */
+#ifdef CONFIG_USE_ESP_WEBSOCKET_CLIENT
+            if (*pState != WEBRTC_SIGNALING_STATE_CONNECTED &&
+                kvsState >= SIGNALING_CLIENT_STATE_READY && kvsState != SIGNALING_CLIENT_STATE_DISCONNECTED &&
+                espSignalingWebSocketIsConnected()) {
+                *pState = WEBRTC_SIGNALING_STATE_CONNECTED;
+            }
+#endif
         } else {
             ESP_LOGW(TAG, "Failed to get signaling client state: 0x%08" PRIx32, (UINT32)status);
             /* Fallback: use cached connection flag */

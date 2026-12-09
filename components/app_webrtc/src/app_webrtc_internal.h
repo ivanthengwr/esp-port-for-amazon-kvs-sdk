@@ -150,6 +150,7 @@ typedef struct {
 
     // === Signaling Management ===
     volatile ATOMIC_BOOL recreate_signaling_client; /* Recreate signaling client flag */
+    volatile UINT64 signalingConnectedTimeMs;        /* GETTIME of last CONNECTED, for idle staleness refresh */
     /* Set by sessionCleanupWait() while it runs signaling disconnect()/connect() with
      * sampleConfigurationObjLock released. app_webrtc_terminate() must wait for this
      * to clear: the lock/unlock handshake in freeAppWebRTCContext() alone cannot see
